@@ -1,0 +1,47 @@
+[package]
+name = "sv-proxy"
+version = "0.1.0"
+edition = "2024"
+description = "Source Engine thin proxy — seamless server transfers for GMod"
+
+[dependencies]
+# Async runtime (multi-threaded by default)
+tokio = { version = "1", features = ["full"] }
+
+# TUI
+ratatui = "0.30"
+crossterm = "0.29"
+
+# Config
+serde = { version = "1", features = ["derive"] }
+toml = "0.9.8"
+
+# Logging
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Error handling
+anyhow = "1"
+thiserror = "2"
+
+# Concurrency
+dashmap = "6"
+arc-swap = "1"
+futures = "0.3"
+
+# Metrics
+metrics = "0.24"
+metrics-exporter-prometheus = { version = "0.18.1", default-features = false, features = ["http-listener"] }
+
+# Misc
+atty = "0.2"
+chrono = "0.4"
+
+# Shared library
+multi-server-shared = { path = "../shared" }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = true
+codegen-units = 1
