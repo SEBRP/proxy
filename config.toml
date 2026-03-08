@@ -1,0 +1,72 @@
+# =============================================================================
+# sv-proxy configuration
+# =============================================================================
+
+[proxy]
+# Address the proxy listens on (clients connect here)
+bind = "0.0.0.0:27015"
+
+# Maximum concurrent player connections
+max_players = 128
+
+# Session inactivity timeout in seconds.
+# Players with no packet activity for this long get reaped.
+session_timeout = 60
+
+# Number of concurrent relay workers sharing the listener socket.
+# Higher values reduce contention under high player counts.
+# 2 is fine for <64 players; 4 for 128+.
+relay_workers = 2
+
+# Interval in seconds between backend health checks.
+# Each check sends an A2S_INFO query and expects a response within 3 s.
+health_check_interval = 10
+
+# Consecutive failed health checks before a backend is declared dead
+# and all its clients are disconnected with a reason message.
+health_check_failures = 3
+
+# Maximum new session creations allowed per IP address per second.
+# IPs exceeding this threshold have handshake packets silently dropped.
+# Set to 0 to disable rate limiting.
+rate_limit_per_ip = 3
+
+# HTTP address for Prometheus /metrics endpoint.
+# Omit or comment out to disable metrics export.
+# metrics_bind = "0.0.0.0:9100"
+
+# Directory for daily log files (YYYY/MM/DD.log).
+# Logs are written on a dedicated thread so proxy performance isn't affected.
+# Can also be set via --log-dir CLI flag.
+# log_dir = "logs"
+
+# =============================================================================
+# Backend servers
+# Each [[server]] block defines a srcds instance the proxy can route to.
+# =============================================================================
+
+[[server]]
+name = "lobby"
+address = "127.0.0.1:27016"
+# If true, new players connect here by default
+default = true
+# Max players this backend can hold (proxy enforces, prevents overfill)
+max_players = 32
+
+[[server]]
+name = "darkrp-1"
+address = "127.0.0.1:27017"
+default = false
+max_players = 64
+
+[[server]]
+name = "darkrp-2"
+address = "127.0.0.1:27018"
+default = false
+max_players = 64
+
+# [[server]]
+# name = "build"
+# address = "10.0.0.5:27015"
+# default = false
+# max_players = 32
