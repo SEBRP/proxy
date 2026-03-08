@@ -10,7 +10,7 @@ use ratatui::widgets::{
 };
 use tracing::Level;
 
-use multi_server_shared::tui as shared_tui;
+use multi_server_common::tui as shared_tui;
 
 use super::app::{App, Panel};
 

@@ -13,8 +13,8 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
 use sv_proxy::config::Config;
-use sv_proxy::file_logger;
-use sv_proxy::log_buffer::{LogBuffer, TuiLogLayer};
+use multi_server_common::file_logger;
+use multi_server_common::log_buffer::{LogBuffer, TuiLogLayer};
 use sv_proxy::protocol;
 use sv_proxy::proxy::Proxy;
 use sv_proxy::session::SessionStore;

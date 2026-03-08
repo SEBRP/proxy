@@ -6,7 +6,7 @@ use arc_swap::ArcSwap;
 use tracing::Level;
 
 use crate::config::Config;
-use crate::log_buffer::{LogBuffer, LogEntry};
+use multi_server_common::log_buffer::{LogBuffer, LogEntry};
 use crate::session::{SessionSnapshot, SessionStore};
 use crate::transfer::TransferEngine;
 
