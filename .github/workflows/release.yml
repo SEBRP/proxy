@@ -52,7 +52,8 @@ jobs:
       - name: Set up git credentials for private repos
         run: |
           git config --global credential.helper store
-          echo "https://x-access-token:${{ secrets.PRIVATE_TOKEN }}@github.com" >> %USERPROFILE%\.git-credentials
+          Add-Content -Path "$env:USERPROFILE\.git-credentials" -Value "https://x-access-token:${{ secrets.PRIVATE_TOKEN }}@github.com"
+        shell: pwsh
 
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
