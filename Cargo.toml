@@ -37,8 +37,7 @@ metrics-exporter-prometheus = { version = "0.18.1", default-features = false, fe
 atty = "0.2"
 chrono = "0.4"
 
-# Shared library
-multi-server-shared = { path = "../shared" }
+multi-server-common = { path = "../common" }
 
 [profile.release]
 opt-level = 2

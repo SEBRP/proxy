@@ -1044,7 +1044,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "multi-server-shared"
+name = "multi-server-common"
 version = "0.1.0"
 dependencies = [
  "chrono",
@@ -1761,7 +1761,7 @@ dependencies = [
  "futures",
  "metrics",
  "metrics-exporter-prometheus",
- "multi-server-shared",
+ "multi-server-common",
  "ratatui",
  "serde",
  "thiserror 2.0.18",
