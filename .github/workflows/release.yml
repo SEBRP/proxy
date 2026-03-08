@@ -24,15 +24,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Configure SSH for private repos
+      - name: Set up git credentials for private repos
         run: |
-          mkdir -p ~/.ssh
-          ssh-keyscan -H github.com >> ~/.ssh/known_hosts
-          echo "$SSH_DEPLOY_KEY" > ~/.ssh/id_rsa
-          chmod 600 ~/.ssh/id_rsa
-          git config --global url."git@github.com:".insteadOf "https://github.com/"
-        env:
-          SSH_DEPLOY_KEY: ${{ secrets.MULTISERVER_COMMON_DEPLOY_KEY }}
+          git config --global credential.helper store
+          echo "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com" > ~/.git-credentials
 
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -54,15 +49,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Configure SSH for private repos
+      - name: Set up git credentials for private repos
         run: |
-          mkdir -p ~/.ssh
-          ssh-keyscan -H github.com >> ~/.ssh/known_hosts
-          echo "$SSH_DEPLOY_KEY" > ~/.ssh/id_rsa
-          chmod 600 ~/.ssh/id_rsa
-          git config --global url."git@github.com:".insteadOf "https://github.com/"
-        env:
-          SSH_DEPLOY_KEY: ${{ secrets.MULTISERVER_COMMON_DEPLOY_KEY }}
+          git config --global credential.helper store
+          echo "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com" > $env:USERPROFILE\.git-credentials
 
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -95,7 +85,7 @@ jobs:
           tags: sv-proxy:latest
           load: true
           secrets: |
-            ssh_key=${{ secrets.MULTISERVER_COMMON_DEPLOY_KEY }}
+            git_token=${{ secrets.GITHUB_TOKEN }}
 
       - name: Save Docker image as tarball
         run: docker save sv-proxy:latest | gzip > sv-proxy-docker.tar.gz
