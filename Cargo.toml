@@ -37,7 +37,7 @@ metrics-exporter-prometheus = { version = "0.18.1", default-features = false, fe
 atty = "0.2"
 chrono = "0.4"
 
-multi-server-common = { path = "../common" }
+multi-server-common = { git = "https://github.com/SEBRP/multi-server-common.git", branch = "main" }
 
 [profile.release]
 opt-level = 2
