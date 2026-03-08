@@ -1046,6 +1046,7 @@ dependencies = [
 [[package]]
 name = "multi-server-common"
 version = "0.1.0"
+source = "git+https://github.com/SEBRP/multi-server-common.git?branch=main#61029c1cc0d44d575075e4ed459338b89fba016e"
 dependencies = [
  "chrono",
  "ratatui",

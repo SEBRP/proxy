@@ -1,12 +1,27 @@
 # ─── Build stage ───
 FROM rust:1.93-slim AS builder
 
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    openssh-client pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
 WORKDIR /build
 COPY Cargo.toml Cargo.lock* ./
 COPY src/ src/
 
+# Set up SSH for private repos
+RUN --mount=type=secret,id=ssh_key \
+    mkdir -p ~/.ssh && \
+    ssh-keyscan -H github.com >> ~/.ssh/known_hosts && \
+    cp /run/secrets/ssh_key ~/.ssh/id_rsa && \
+    chmod 600 ~/.ssh/id_rsa && \
+    git config --global url."git@github.com:".insteadOf "https://github.com/" && \
+    git config --global url.ssh://git@github.com/.insteadOf https://github.com/
+
 # Build in release mode with LTO
-RUN cargo build --release && strip target/release/sv-proxy
+RUN --mount=type=secret,id=ssh_key \
+    CARGO_NET_GIT_FETCH_WITH_CLI=true \
+    cargo build --release && strip target/release/sv-proxy
 
 # ─── Runtime stage ───
 FROM debian:trixie-slim
