@@ -325,15 +325,64 @@ pub fn sniff_disconnect(data: &[u8]) -> bool {
     if data[8] & PACKET_FLAG_RELIABLE != 0 {
         return false;
     }
-    if data.len() < 10 {
+    // Message payload starts after byte 8 (flags).  If the choked flag is
+    // set, byte 9 is the choked-packet count and payload starts at byte 10.
+    let payload_start: usize = if data[8] & PACKET_FLAG_CHOKED != 0 { 10 } else { 9 };
+    if data.len() <= payload_start {
         return false;
     }
-    (data[9] & 0x3F) == NET_DISCONNECT
+    (data[payload_start] & 0x3F) == NET_DISCONNECT
 }
 
 #[inline]
 pub fn is_connection_start(data: &[u8]) -> bool {
     is_oob(data) && oob_type(data) == A2S_GETCHALLENGE
+}
+
+/// Human-readable packet type description for logging.
+pub fn describe_packet(data: &[u8]) -> String {
+    if data.len() < 4 {
+        return format!("tiny({} bytes)", data.len());
+    }
+    if is_oob(data) {
+        let t = oob_type(data);
+        let name = match t {
+            A2S_GETCHALLENGE => "A2S_GETCHALLENGE",
+            S2C_CHALLENGE => "S2C_CHALLENGE",
+            C2S_CONNECT => "C2S_CONNECT",
+            S2C_CONNECTION => "S2C_CONNECTION",
+            S2C_REJECT => "S2C_REJECT",
+            A2S_INFO => "A2S_INFO",
+            A2S_PLAYER => "A2S_PLAYER",
+            A2S_RULES => "A2S_RULES",
+            S2C_INFO => "S2C_INFO",
+            _ => "OOB_UNKNOWN",
+        };
+        format!("OOB:{}(0x{:02X}, {} bytes)", name, t, data.len())
+    } else if is_split(data) {
+        format!("SPLIT({} bytes)", data.len())
+    } else if is_channel(data) {
+        let seq = read_seq(data);
+        let ack = read_ack(data);
+        let flags = data[8];
+        let mut flag_names = Vec::new();
+        if flags & PACKET_FLAG_RELIABLE != 0 { flag_names.push("REL"); }
+        if flags & PACKET_FLAG_COMPRESSED != 0 { flag_names.push("COMP"); }
+        if flags & PACKET_FLAG_CHOKED != 0 { flag_names.push("CHOKE"); }
+        let f = if flag_names.is_empty() { "none".to_string() } else { flag_names.join("|") };
+        format!("CHAN(seq={}, ack={}, flags={}, {} bytes)", seq, ack, f, data.len())
+    } else {
+        format!("UNKNOWN({} bytes, header={:02X?})", data.len(), &data[..data.len().min(4)])
+    }
+}
+
+/// Hex dump of the first N bytes of a packet, for diagnostic logging.
+pub fn hex_prefix(data: &[u8], n: usize) -> String {
+    data.iter()
+        .take(n)
+        .map(|b| format!("{:02X}", b))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn skip_nul_string(data: &[u8], pos: usize) -> Option<usize> {
@@ -585,6 +634,31 @@ mod tests {
         pkt[4..8].copy_from_slice(&99u32.to_le_bytes());
         pkt[8] = 0x00;
         pkt[9] = 0x01; // NET_DISCONNECT in lower 6 bits
+        assert!(sniff_disconnect(&pkt));
+    }
+
+    #[test]
+    fn sniff_disconnect_choked_not_false_positive() {
+        // Choked packet with choked_count=1 must NOT be detected as disconnect.
+        // Byte 9 is the choked count here, not the message type.
+        let mut pkt = vec![0u8; 16];
+        pkt[0..4].copy_from_slice(&100u32.to_le_bytes());
+        pkt[4..8].copy_from_slice(&99u32.to_le_bytes());
+        pkt[8] = PACKET_FLAG_CHOKED; // 0x10
+        pkt[9] = 0x01; // choked count = 1 (NOT a disconnect!)
+        pkt[10] = 0x03; // actual message type: NET_TICK
+        assert!(!sniff_disconnect(&pkt), "Choked count of 1 must not be mistaken for NET_DISCONNECT");
+    }
+
+    #[test]
+    fn sniff_disconnect_choked_real_disconnect() {
+        // Choked packet where the actual payload IS a disconnect.
+        let mut pkt = vec![0u8; 16];
+        pkt[0..4].copy_from_slice(&100u32.to_le_bytes());
+        pkt[4..8].copy_from_slice(&99u32.to_le_bytes());
+        pkt[8] = PACKET_FLAG_CHOKED;
+        pkt[9] = 0x02; // choked count = 2
+        pkt[10] = 0x01; // NET_DISCONNECT in lower 6 bits
         assert!(sniff_disconnect(&pkt));
     }
 

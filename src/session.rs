@@ -230,12 +230,24 @@ impl SessionStore {
     pub fn expire_inactive(&self, timeout: std::time::Duration) -> usize {
         let now = Instant::now();
         let before = self.inner.len();
-        self.inner.retain(|_, session| {
+        self.inner.retain(|addr, session| {
             // Never reap a session mid-transfer
             if session.transferring.load(Ordering::Relaxed) {
                 return true;
             }
-            now.duration_since(session.last_activity) < timeout
+            let idle = now.duration_since(session.last_activity);
+            if idle >= timeout {
+                tracing::info!(
+                    "Reaping session {} → {} (idle {:.1}s, timeout {:.1}s, connected {:.1}s)",
+                    addr,
+                    session.backend_name,
+                    idle.as_secs_f64(),
+                    timeout.as_secs_f64(),
+                    now.duration_since(session.connected_at).as_secs_f64(),
+                );
+                return false;
+            }
+            true
         });
         before - self.inner.len()
     }
