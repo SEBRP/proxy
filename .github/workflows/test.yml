@@ -15,10 +15,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up git credentials for private repos
-        run: |
-          git config --global credential.helper store
-          echo "https://x-access-token:${{ secrets.PRIVATE_TOKEN }}@github.com" > ~/.git-credentials
+      - name: Configure git credentials
+        run: git config --global url."https://x-access-token:${{ secrets.PRIVATE_TOKEN }}@github.com/".insteadOf "https://github.com/"
 
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
