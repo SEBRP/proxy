@@ -9,13 +9,13 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock* ./
 COPY src/ src/
 
-# Build with git credentials helper (token passed via build secret)
+# Build with .netrc for GitHub authentication
 RUN --mount=type=secret,id=git_token \
-    git config --global credential.helper store && \
-    echo "https://x-access-token:$(cat /run/secrets/git_token)@github.com" > ~/.git-credentials && \
+    echo "machine github.com login x-access-token password $(cat /run/secrets/git_token)" > ~/.netrc && \
+    chmod 600 ~/.netrc && \
     CARGO_NET_GIT_FETCH_WITH_CLI=true cargo build --release && \
     strip target/release/sv-proxy && \
-    rm ~/.git-credentials
+    rm ~/.netrc
 
 # ─── Runtime stage ───
 FROM debian:trixie-slim
