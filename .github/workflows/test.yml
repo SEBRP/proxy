@@ -31,6 +31,11 @@ jobs:
           key: test-${{ runner.os }}-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
           restore-keys: test-${{ runner.os }}-
 
+      - name: Update multi-server-common
+        run: cargo update -p multi-server-common
+        env:
+          CARGO_NET_GIT_FETCH_WITH_CLI: true
+
       - name: Run tests
         run: cargo test --release
         env:
