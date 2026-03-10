@@ -149,14 +149,28 @@ impl Proxy {
             // ── Known client ───────────────────────────────────────────────────
             if sessions.contains(&src_addr) {
                 if sessions.is_transferring(&src_addr) {
+                    debug!("[w{}] Dropping packet from {} during transfer ({})", id, src_addr, protocol::describe_packet(data));
                     continue;
                 }
 
                 if protocol::sniff_disconnect(data) {
-                    info!("Client {} sent disconnect", src_addr);
+                    info!(
+                        "Client {} sent disconnect — pkt: {} | hex: [{}]",
+                        src_addr,
+                        protocol::describe_packet(data),
+                        protocol::hex_prefix(data, 16),
+                    );
                     sessions.remove(&src_addr);
                     metrics::counter!("disconnects_total", "reason" => "client").increment(1);
                     continue;
+                }
+
+                // Log OOB handshake packets from client (C2S_CONNECT, etc.)
+                if protocol::is_oob(data) {
+                    debug!(
+                        "[w{}] {} → backend: {}",
+                        id, src_addr, protocol::describe_packet(data),
+                    );
                 }
 
                 // Track client outgoing sequence (for transfer engine)
@@ -237,8 +251,10 @@ impl Proxy {
                 let sessions = sessions.clone();
                 let expected_backend = backend_addr;
                 tokio::spawn(async move {
+                    tracing::debug!("Relay task started for {} (backend {})", client_addr, expected_backend);
                     let result = std::panic::AssertUnwindSafe(async {
                         let mut buf = [0u8; MAX_PACKET_SIZE];
+                        let mut backend_pkt_count: u64 = 0;
                         loop {
                             match backend_socket.recv_from(&mut buf).await {
                                 Ok((len, from)) => {
@@ -250,11 +266,23 @@ impl Proxy {
                                         continue;
                                     }
                                     let pkt = &mut buf[..len];
+                                    backend_pkt_count += 1;
+
+                                    // Log OOB handshake packets from backend
+                                    if protocol::is_oob(pkt) {
+                                        tracing::debug!(
+                                            "Backend → {}: {}",
+                                            client_addr, protocol::describe_packet(pkt),
+                                        );
+                                    }
 
                                     if protocol::sniff_disconnect(pkt) {
                                         tracing::info!(
-                                            "Backend sent disconnect to {}",
-                                            client_addr
+                                            "Backend sent disconnect to {} — pkt: {} | hex: [{}] | after {} backend pkts",
+                                            client_addr,
+                                            protocol::describe_packet(pkt),
+                                            protocol::hex_prefix(pkt, 16),
+                                            backend_pkt_count,
                                         );
                                         let _ = listener.send_to(pkt, client_addr).await;
                                         sessions.remove(&client_addr);
@@ -272,18 +300,28 @@ impl Proxy {
                                     }
 
                                     if let Err(e) = listener.send_to(pkt, client_addr).await {
-                                        tracing::debug!("Reverse relay send error: {}", e);
+                                        tracing::warn!(
+                                            "Reverse relay send error for {} after {} pkts: {}",
+                                            client_addr, backend_pkt_count, e,
+                                        );
                                         break;
                                     }
                                     metrics::counter!("packets_relayed_total", "direction" => "backend_to_client").increment(1);
                                     metrics::counter!("bytes_relayed_total", "direction" => "backend_to_client").increment(len as u64);
                                 }
                                 Err(e) => {
-                                    tracing::debug!("Reverse relay recv error: {}", e);
+                                    tracing::warn!(
+                                        "Reverse relay recv error for {} after {} pkts: {}",
+                                        client_addr, backend_pkt_count, e,
+                                    );
                                     break;
                                 }
                             }
                         }
+                        tracing::debug!(
+                            "Relay task for {} exiting (relayed {} backend packets)",
+                            client_addr, backend_pkt_count,
+                        );
                     });
                     if let Err(panic) = futures::FutureExt::catch_unwind(result).await {
                         let msg = panic
