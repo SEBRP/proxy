@@ -25,12 +25,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /build/target/release/sv-proxy /usr/local/bin/sv-proxy
-COPY config.toml /etc/sv-proxy/config.toml
+COPY config.toml /app/config.toml
 
 # The proxy port — expose as UDP only. The actual port depends on config.toml.
 EXPOSE 27015/udp
 # Prometheus metrics (HTTP) — scraped by Prometheus on the internal network.
-EXPOSE 9100/tcp
 
 # Log files are written here (→ mount a volume or host path).
 VOLUME ["/logs"]
@@ -48,7 +47,7 @@ VOLUME ["/logs"]
 # directly — zero NAT overhead, full ephemeral port range, and
 # accurate client source IPs in logs.
 #
-#   docker run --network host -v ./config.toml:/etc/sv-proxy/config.toml sv-proxy
+#   docker run --network host -v ./config.toml:/app/config.toml sv-proxy
 #
 # If you must use bridge networking (e.g. orchestration constraints),
 # increase the conntrack table size:
@@ -56,4 +55,4 @@ VOLUME ["/logs"]
 # ──────────────────────────────────────────────────────────────────────────
 
 ENTRYPOINT ["sv-proxy"]
-CMD ["--config", "/etc/sv-proxy/config.toml"]
+CMD ["--config", "/app/config.toml"]

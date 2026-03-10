@@ -37,7 +37,6 @@ rate_limit_per_ip = 3
 
 # Directory for daily log files (YYYY/MM/DD.log).
 # Logs are written on a dedicated thread so proxy performance isn't affected.
-# Can also be set via --log-dir CLI flag.
 # log_dir = "logs"
 
 # =============================================================================
