@@ -21,17 +21,15 @@ use sv_proxy::session::SessionStore;
 use sv_proxy::transfer::TransferEngine;
 use sv_proxy::tui::{self, App};
 
-const DEFAULT_CONFIG: &str = "config.toml";
-
 #[tokio::main]
 async fn main() -> Result<()> {
-    let (config_path, log_dir_override) = parse_args();
+    let config_path = multi_server_common::config::resolve_config_path("config.toml");
 
     let log_buffer = LogBuffer::new();
 
     // Load config early so we can read log_dir before tracing init.
     let config = Config::load(&config_path)?;
-    let log_dir = log_dir_override.or_else(|| config.proxy.log_dir.clone());
+    let log_dir = config.proxy.log_dir.clone();
 
     let is_tty = atty::is(atty::Stream::Stdout);
     init_tracing(is_tty, &log_buffer, log_dir.as_deref());
@@ -310,53 +308,6 @@ async fn disconnect_backend_clients(
         metrics::counter!("disconnects_total", "reason" => "health").increment(1);
         tracing::info!("Disconnected client {} (backend {} down)", client_addr, backend_name);
     }
-}
-
-fn parse_args() -> (PathBuf, Option<String>) {
-    let args: Vec<String> = std::env::args().collect();
-    let mut config_path = PathBuf::from(DEFAULT_CONFIG);
-    let mut log_dir: Option<String> = None;
-
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--config" | "-c" => {
-                if i + 1 < args.len() {
-                    config_path = PathBuf::from(&args[i + 1]);
-                    i += 2;
-                } else {
-                    eprintln!("Error: --config requires a path argument");
-                    std::process::exit(1);
-                }
-            }
-            "--log-dir" => {
-                if i + 1 < args.len() {
-                    log_dir = Some(args[i + 1].clone());
-                    i += 2;
-                } else {
-                    eprintln!("Error: --log-dir requires a path argument");
-                    std::process::exit(1);
-                }
-            }
-            "--help" | "-h" => {
-                println!("sv-proxy - Source Engine server network proxy");
-                println!();
-                println!("Usage: sv-proxy [OPTIONS]");
-                println!();
-                println!("Options:");
-                println!("  -c, --config <PATH>   Config file path [default: config.toml]");
-                println!("      --log-dir <PATH>  Directory for daily log files (overrides config)");
-                println!("  -h, --help            Show this help");
-                std::process::exit(0);
-            }
-            other => {
-                eprintln!("Unknown argument: {}", other);
-                std::process::exit(1);
-            }
-        }
-    }
-
-    (config_path, log_dir)
 }
 
 fn init_tracing(is_tty: bool, log_buffer: &LogBuffer, log_dir: Option<&str>) {

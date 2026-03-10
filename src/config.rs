@@ -70,9 +70,10 @@ pub struct ServerConfig {
 
 impl Config {
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
-        let content = std::fs::read_to_string(path)
-            .map_err(|e| anyhow::anyhow!("Failed to read config file {:?}: {}", path, e))?;
-        Self::parse(&content)
+        let mut config: Config = multi_server_common::config::load_config(path)?;
+        config.resolve_addresses()?;
+        config.validate()?;
+        Ok(config)
     }
 
     pub fn parse(content: &str) -> anyhow::Result<Self> {
