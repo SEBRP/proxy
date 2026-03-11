@@ -133,7 +133,7 @@ impl TransferEngine {
                     // client to SIGNONSTATE_CONNECTED and the old relay is
                     // aborted. Disconnect cleanly so the player sees an error.
                     let reason = format!("Transfer failed: {}", e);
-                    error!("OOB handshake failed: {}. Disconnecting client.", e);
+                    error!("OOB handshake failed: {:#}. Disconnecting client.", e);
 
                     metrics::counter!("transfers_total", "result" => "failed", "target" => new_backend_name.clone()).increment(1);
                     metrics::histogram!("transfer_duration_seconds", "target" => new_backend_name.clone()).record(start.elapsed().as_secs_f64());
@@ -150,7 +150,7 @@ impl TransferEngine {
                         .await;
 
                     self.sessions.remove(&client_addr);
-                    bail!("Transfer failed: OOB handshake with new backend: {}", e);
+                    bail!("Transfer failed: OOB handshake with new backend: {:#}", e);
                 }
             }
         } else {
@@ -296,7 +296,13 @@ impl TransferEngine {
 
         let challenge = tokio::time::timeout(self.handshake_timeout, async {
             loop {
-                let (len, from) = socket.recv_from(&mut buf).await?;
+                let (len, from) = match socket.recv_from(&mut buf).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        warn!("Handshake recv error (challenge phase): {}", e);
+                        return Err(e.into());
+                    }
+                };
                 if from != backend_addr {
                     debug!("Handshake: ignoring packet from {} (expected {})", from, backend_addr);
                     continue;
@@ -329,12 +335,23 @@ impl TransferEngine {
 
         tokio::time::timeout(self.handshake_timeout, async {
             loop {
-                let (len, from) = socket.recv_from(&mut buf).await?;
+                let (len, from) = match socket.recv_from(&mut buf).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        warn!("Handshake recv error (acceptance phase): {}", e);
+                        return Err(e.into());
+                    }
+                };
                 if from != backend_addr {
                     debug!("Handshake: ignoring packet from {} (expected {})", from, backend_addr);
                     continue;
                 }
                 let data = &buf[..len];
+                info!(
+                    "Handshake acceptance: received {} from {}",
+                    protocol::describe_packet(data),
+                    from,
+                );
                 if protocol::is_connection_accepted(data) {
                     return Ok::<(), anyhow::Error>(());
                 }
@@ -343,8 +360,8 @@ impl TransferEngine {
                         .unwrap_or_else(|| "unknown".to_string());
                     bail!("Backend rejected connection: {}", reason);
                 }
-                debug!(
-                    "Handshake: ignoring non-connection packet from backend: {}",
+                warn!(
+                    "Handshake: unexpected packet from backend during acceptance: {}",
                     protocol::describe_packet(data),
                 );
             }
