@@ -1,7 +1,8 @@
 use std::fmt;
 
 pub const OOB_HEADER: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFF];
-pub const SPLIT_HEADER: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFE];
+/// Source Engine writes split header as little-endian i32 `-2` (0xFFFFFFFE).
+pub const SPLIT_HEADER: [u8; 4] = [0xFE, 0xFF, 0xFF, 0xFF];
 
 pub const A2S_GETCHALLENGE: u8 = b'q';
 pub const S2C_CHALLENGE: u8 = b'A';
@@ -471,10 +472,15 @@ mod tests {
 
     #[test]
     fn split_detection() {
-        let split = [0xFF, 0xFF, 0xFF, 0xFE, 0x01, 0x00, 0x00, 0x00, 0x00];
+        // Little-endian i32 -2 = 0xFFFFFFFE = [0xFE, 0xFF, 0xFF, 0xFF]
+        let split = [0xFE, 0xFF, 0xFF, 0xFF, 0x01, 0x00, 0x00, 0x00, 0x00];
         assert!(is_split(&split));
         assert!(!is_oob(&split));
         assert!(!is_channel(&split));
+
+        // Big-endian ordering must NOT match (old bug)
+        let big_endian = [0xFF, 0xFF, 0xFF, 0xFE, 0x01, 0x00, 0x00, 0x00, 0x00];
+        assert!(!is_split(&big_endian));
     }
 
     #[test]
@@ -724,6 +730,22 @@ mod tests {
         // Same but real disconnect at byte 14
         pkt[14] = 0x01; // NET_DISCONNECT
         assert!(sniff_disconnect(&pkt));
+    }
+
+    #[test]
+    fn sniff_disconnect_split_packet_not_false_positive() {
+        // Reproduces the real-world bug: a split packet (0xFE 0xFF 0xFF 0xFF)
+        // was misidentified as a channel packet because SPLIT_HEADER was wrong.
+        // Exact packet from production logs (first 16 bytes):
+        let pkt: Vec<u8> = vec![
+            0xFE, 0xFF, 0xFF, 0xFF, // split header (LE i32 -2)
+            0x02, 0x00, 0x00, 0x00, // split payload
+            0x04,                   // more split payload
+            0x01, 0xE0, 0x04, 0x42, 0x70, 0x17, 0x42, // data
+        ];
+        assert!(is_split(&pkt), "Must be recognized as a split packet");
+        assert!(!is_channel(&pkt), "Split packets must not be classified as channel");
+        assert!(!sniff_disconnect(&pkt), "Split packets must not trigger disconnect detection");
     }
 
     #[test]
