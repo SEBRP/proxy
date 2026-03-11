@@ -42,7 +42,10 @@ pub const SIGNONSTATE_FULL: u8 = 6;
 
 pub const PACKET_FLAG_RELIABLE: u8 = 1 << 0;
 pub const PACKET_FLAG_COMPRESSED: u8 = 1 << 1;
+pub const PACKET_FLAG_ENCRYPTED: u8 = 1 << 2;
+pub const PACKET_FLAG_SPLIT: u8 = 1 << 3;
 pub const PACKET_FLAG_CHOKED: u8 = 1 << 4;
+pub const PACKET_FLAG_CHALLENGE: u8 = 1 << 5;
 
 #[inline]
 pub fn is_oob(data: &[u8]) -> bool {
@@ -325,9 +328,17 @@ pub fn sniff_disconnect(data: &[u8]) -> bool {
     if data[8] & PACKET_FLAG_RELIABLE != 0 {
         return false;
     }
-    // Message payload starts after byte 8 (flags).  If the choked flag is
-    // set, byte 9 is the choked-packet count and payload starts at byte 10.
-    let payload_start: usize = if data[8] & PACKET_FLAG_CHOKED != 0 { 10 } else { 9 };
+    // Message payload starts after byte 8 (flags).  Optional header fields
+    // shift the payload start:
+    //   - CHOKED  (0x10): +1 byte (choked packet count)
+    //   - CHALLENGE (0x20): +4 bytes (challenge number)
+    let mut payload_start: usize = 9;
+    if data[8] & PACKET_FLAG_CHOKED != 0 {
+        payload_start += 1;
+    }
+    if data[8] & PACKET_FLAG_CHALLENGE != 0 {
+        payload_start += 4;
+    }
     if data.len() <= payload_start {
         return false;
     }
@@ -368,7 +379,10 @@ pub fn describe_packet(data: &[u8]) -> String {
         let mut flag_names = Vec::new();
         if flags & PACKET_FLAG_RELIABLE != 0 { flag_names.push("REL"); }
         if flags & PACKET_FLAG_COMPRESSED != 0 { flag_names.push("COMP"); }
+        if flags & PACKET_FLAG_ENCRYPTED != 0 { flag_names.push("ENC"); }
+        if flags & PACKET_FLAG_SPLIT != 0 { flag_names.push("SPLIT"); }
         if flags & PACKET_FLAG_CHOKED != 0 { flag_names.push("CHOKE"); }
+        if flags & PACKET_FLAG_CHALLENGE != 0 { flag_names.push("CHAL"); }
         let f = if flag_names.is_empty() { "none".to_string() } else { flag_names.join("|") };
         format!("CHAN(seq={}, ack={}, flags={}, {} bytes)", seq, ack, f, data.len())
     } else {
@@ -659,6 +673,56 @@ mod tests {
         pkt[8] = PACKET_FLAG_CHOKED;
         pkt[9] = 0x02; // choked count = 2
         pkt[10] = 0x01; // NET_DISCONNECT in lower 6 bits
+        assert!(sniff_disconnect(&pkt));
+    }
+
+    #[test]
+    fn sniff_disconnect_challenge_not_false_positive() {
+        // Reproduces the real-world bug: PACKET_FLAG_CHALLENGE (0x20) inserts
+        // 4 challenge bytes before the payload.  Without accounting for this,
+        // a challenge value like 0xC1 (& 0x3F == 1 == NET_DISCONNECT) causes
+        // a false positive.
+        //
+        // Real packet from logs:
+        // 03 00 00 00 01 00 00 00 20 C1 6D 01 FD 23 DA 71
+        let pkt: Vec<u8> = vec![
+            0x03, 0x00, 0x00, 0x00, // seq = 3
+            0x01, 0x00, 0x00, 0x00, // ack = 1
+            0x20,                   // flags = CHALLENGE
+            0xC1, 0x6D, 0x01, 0xFD, // challenge bytes (NOT message data)
+            0x23, 0xDA, 0x71,       // actual payload (0x23 = not disconnect)
+        ];
+        assert!(!sniff_disconnect(&pkt), "Challenge bytes must not be mistaken for NET_DISCONNECT");
+    }
+
+    #[test]
+    fn sniff_disconnect_challenge_real_disconnect() {
+        // CHALLENGE flag set, but the actual payload (after 4 challenge bytes)
+        // IS a disconnect.
+        let mut pkt = vec![0u8; 18];
+        pkt[0..4].copy_from_slice(&100u32.to_le_bytes());
+        pkt[4..8].copy_from_slice(&99u32.to_le_bytes());
+        pkt[8] = PACKET_FLAG_CHALLENGE; // 0x20
+        pkt[9..13].copy_from_slice(&[0xAB, 0xCD, 0xEF, 0x12]); // challenge
+        pkt[13] = 0x01; // NET_DISCONNECT at actual payload start
+        assert!(sniff_disconnect(&pkt));
+    }
+
+    #[test]
+    fn sniff_disconnect_choked_and_challenge() {
+        // Both CHOKED and CHALLENGE flags: +1 (choked count) +4 (challenge)
+        // = payload starts at byte 14.
+        let mut pkt = vec![0u8; 18];
+        pkt[0..4].copy_from_slice(&100u32.to_le_bytes());
+        pkt[4..8].copy_from_slice(&99u32.to_le_bytes());
+        pkt[8] = PACKET_FLAG_CHOKED | PACKET_FLAG_CHALLENGE; // 0x30
+        pkt[9] = 0x01;  // choked count (NOT disconnect!)
+        pkt[10..14].copy_from_slice(&[0x01, 0x00, 0x00, 0x00]); // challenge (first byte = 0x01, NOT disconnect!)
+        pkt[14] = 0x03; // actual payload: NET_TICK, not disconnect
+        assert!(!sniff_disconnect(&pkt));
+
+        // Same but real disconnect at byte 14
+        pkt[14] = 0x01; // NET_DISCONNECT
         assert!(sniff_disconnect(&pkt));
     }
 
