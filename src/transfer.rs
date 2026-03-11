@@ -108,12 +108,13 @@ impl TransferEngine {
             client_addr, reset_seq, SIGNON_RESET_COPIES
         );
 
-        // Reuse the existing ephemeral socket. The old relay task was
-        // already aborted so no one is reading from it.
-        let new_socket = self
-            .sessions
-            .get_backend_socket(&client_addr)
-            .context("Session socket disappeared during transfer")?;
+        // Bind a fresh ephemeral socket for the new backend so there are
+        // no leftover packets from the old connection in the recv buffer.
+        let new_socket = Arc::new(
+            UdpSocket::bind("0.0.0.0:0")
+                .await
+                .context("Failed to bind new backend socket for transfer")?,
+        );
         let new_port = new_socket.local_addr()?.port();
 
         if let Some(ref connect_payload) = cached_connect {
@@ -297,14 +298,17 @@ impl TransferEngine {
             loop {
                 let (len, from) = socket.recv_from(&mut buf).await?;
                 if from != backend_addr {
-                    continue; // ignore packets from other sources
+                    debug!("Handshake: ignoring packet from {} (expected {})", from, backend_addr);
+                    continue;
                 }
                 let data = &buf[..len];
                 if let Some(c) = protocol::parse_challenge_response(data) {
                     return Ok::<i32, anyhow::Error>(c);
                 }
-                // Not a challenge response—keep waiting
-                debug!("Ignoring non-challenge packet from backend");
+                debug!(
+                    "Handshake: ignoring non-challenge packet from backend: {}",
+                    protocol::describe_packet(data),
+                );
             }
         })
         .await
@@ -327,6 +331,7 @@ impl TransferEngine {
             loop {
                 let (len, from) = socket.recv_from(&mut buf).await?;
                 if from != backend_addr {
+                    debug!("Handshake: ignoring packet from {} (expected {})", from, backend_addr);
                     continue;
                 }
                 let data = &buf[..len];
@@ -338,8 +343,10 @@ impl TransferEngine {
                         .unwrap_or_else(|| "unknown".to_string());
                     bail!("Backend rejected connection: {}", reason);
                 }
-                // Not a connection response—keep waiting
-                debug!("Ignoring non-connection packet from backend");
+                debug!(
+                    "Handshake: ignoring non-connection packet from backend: {}",
+                    protocol::describe_packet(data),
+                );
             }
         })
         .await
