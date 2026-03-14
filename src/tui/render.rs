@@ -5,14 +5,13 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Table, TableState,
-};
+use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState};
 use tracing::Level;
 
 use multi_server_common::tui as shared_tui;
 
 use super::app::{App, Panel};
+use crate::ServerStatus;
 
 const TICK_RATE_MS: u64 = 250;
 
@@ -32,30 +31,17 @@ pub async fn run_tui(mut app: App) -> Result<()> {
                 // Transfer popup keys
                 if app.transfer_popup.is_some() {
                     match key.code {
-                        KeyCode::Esc => app.close_transfer_popup(),
-                        KeyCode::Up | KeyCode::Char('k') => {
-                            if let Some(popup) = &mut app.transfer_popup {
-                                popup.cursor = popup.cursor.saturating_sub(1);
-                            }
-                        }
-                        KeyCode::Down | KeyCode::Char('j') => {
-                            if let Some(popup) = &mut app.transfer_popup {
-                                if !popup.targets.is_empty() {
-                                    popup.cursor =
-                                        (popup.cursor + 1).min(popup.targets.len() - 1);
-                                }
-                            }
-                        }
-                        KeyCode::Enter => app.confirm_transfer(),
+                        KeyCode::Esc => app.popup_back(),
+                        KeyCode::Up | KeyCode::Char('k') => app.popup_cursor_up(),
+                        KeyCode::Down | KeyCode::Char('j') => app.popup_cursor_down(),
+                        KeyCode::Enter => app.popup_enter(),
                         _ => {}
                     }
                     continue;
                 }
 
                 match key.code {
-                    KeyCode::Char('c')
-                        if key.modifiers.contains(KeyModifiers::CONTROL) =>
-                    {
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                         app.should_quit = true;
                     }
 
@@ -95,7 +81,7 @@ fn draw_ui(f: &mut ratatui::Frame, app: &mut App) {
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),  // header
+            Constraint::Length(3), // header
             Constraint::Min(10),   // main
             Constraint::Length(1), // footer / keybinds
         ])
@@ -148,6 +134,7 @@ fn draw_servers(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
         Cell::from("Name"),
         Cell::from("Address"),
         Cell::from("Players"),
+        Cell::from("Status"),
         Cell::from("Default"),
     ])
     .style(Style::default().fg(Color::Cyan).bold());
@@ -157,10 +144,17 @@ fn draw_servers(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
         .iter()
         .map(|s| {
             let default_marker = if s.is_default { "★" } else { "" };
+            let (status_text, status_color) = match s.status {
+                ServerStatus::Online => ("online", Color::Green),
+                ServerStatus::Reconnecting => ("reconnecting", Color::Yellow),
+                ServerStatus::Offline => ("offline", Color::Red),
+                ServerStatus::Unknown => ("...", Color::DarkGray),
+            };
             Row::new(vec![
                 Cell::from(s.name.clone()),
                 Cell::from(s.address.clone()),
                 Cell::from(format!("{}/{}", s.players, s.max_players)),
+                Cell::from(Span::styled(status_text, Style::default().fg(status_color))),
                 Cell::from(default_marker),
             ])
         })
@@ -169,9 +163,10 @@ fn draw_servers(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
     let table = Table::new(
         rows,
         [
-            Constraint::Percentage(25),
-            Constraint::Percentage(35),
-            Constraint::Percentage(25),
+            Constraint::Percentage(20),
+            Constraint::Percentage(30),
+            Constraint::Percentage(20),
+            Constraint::Percentage(15),
             Constraint::Percentage(15),
         ],
     )
@@ -181,11 +176,7 @@ fn draw_servers(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
             .title(" Servers ")
             .border_style(Style::default().fg(border_color)),
     )
-    .row_highlight_style(
-        Style::default()
-            .bg(Color::DarkGray)
-            .bold(),
-    );
+    .row_highlight_style(Style::default().bg(Color::DarkGray).bold());
 
     let mut state = TableState::default();
     if !app.servers.is_empty() {
@@ -235,11 +226,7 @@ fn draw_players(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
             .title(format!(" Players ({}) ", app.players.len()))
             .border_style(Style::default().fg(border_color)),
     )
-    .row_highlight_style(
-        Style::default()
-            .bg(Color::DarkGray)
-            .bold(),
-    );
+    .row_highlight_style(Style::default().bg(Color::DarkGray).bold());
 
     let mut state = TableState::default();
     if !app.players.is_empty() {
@@ -262,15 +249,24 @@ fn draw_logs(f: &mut ratatui::Frame, area: Rect, app: &App) {
 }
 
 fn draw_footer(f: &mut ratatui::Frame, area: Rect, app: &App) {
-    if app.transfer_popup.is_some() {
-        let keys = Line::from(vec![
-            Span::styled(" ↑↓/jk", Style::default().fg(Color::Yellow)),
-            Span::raw(" select server │ "),
-            Span::styled("Enter", Style::default().fg(Color::Yellow)),
-            Span::raw(" confirm │ "),
-            Span::styled("Esc", Style::default().fg(Color::Yellow)),
-            Span::raw(" cancel"),
-        ]);
+    if let Some(popup) = &app.transfer_popup {
+        use super::app::PopupState;
+        let keys = match popup.state {
+            PopupState::Selecting => Line::from(vec![
+                Span::styled(" ↑↓/jk", Style::default().fg(Color::Yellow)),
+                Span::raw(" navigate │ "),
+                Span::styled("Enter", Style::default().fg(Color::Yellow)),
+                Span::raw(" select │ "),
+                Span::styled("Esc", Style::default().fg(Color::Yellow)),
+                Span::raw(" cancel"),
+            ]),
+            PopupState::Confirming => Line::from(vec![
+                Span::styled(" Enter", Style::default().fg(Color::Yellow)),
+                Span::raw(" confirm transfer │ "),
+                Span::styled("Esc", Style::default().fg(Color::Yellow)),
+                Span::raw(" back"),
+            ]),
+        };
         f.render_widget(Paragraph::new(keys), area);
     } else {
         let mut extra: Vec<Span> = Vec::new();
@@ -291,43 +287,165 @@ fn draw_footer(f: &mut ratatui::Frame, area: Rect, app: &App) {
 }
 
 fn draw_transfer_popup(f: &mut ratatui::Frame, app: &mut App) {
+    use super::app::PopupState;
+
     let popup = match &app.transfer_popup {
         Some(p) => p,
         None => return,
     };
 
     let area = f.area();
-    let popup_width = 44u16;
-    let popup_height = (popup.targets.len() as u16 + 4).min(area.height.saturating_sub(4));
+
+    match popup.state {
+        PopupState::Selecting => draw_transfer_select(f, area, popup),
+        PopupState::Confirming => draw_transfer_confirm(f, area, popup),
+    }
+}
+
+fn draw_transfer_select(f: &mut ratatui::Frame, area: Rect, popup: &super::app::TransferPopup) {
+    // Sizing: wide enough for server details, tall enough for all targets + header lines.
+    let popup_width = 60u16.min(area.width.saturating_sub(4));
+    // 2 border + 1 "from" line + 1 blank + targets + 1 padding
+    let content_lines = popup.targets.len() as u16 + 3;
+    let popup_height = (content_lines + 2).min(area.height.saturating_sub(4));
     let x = area.width.saturating_sub(popup_width) / 2;
     let y = area.height.saturating_sub(popup_height) / 2;
-    let popup_area = Rect::new(x, y, popup_width.min(area.width), popup_height);
+    let popup_area = Rect::new(x, y, popup_width, popup_height);
 
     f.render_widget(Clear, popup_area);
 
     let title = format!(" Transfer {} ", popup.player_display);
-    let items: Vec<ListItem> = popup
-        .targets
-        .iter()
-        .map(|name| ListItem::new(format!("  {}", name)))
-        .collect();
 
-    let list = List::new(items)
-        .block(
-            Block::bordered()
-                .title(title)
-                .border_style(Style::default().fg(Color::Magenta)),
-        )
-        .highlight_style(
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(vec![
+        Span::styled(" Currently on: ", Style::default().fg(Color::DarkGray)),
+        Span::styled(
+            &popup.current_server,
+            Style::default().fg(Color::Cyan).bold(),
+        ),
+    ]));
+    lines.push(Line::raw(""));
+
+    for (i, target) in popup.targets.iter().enumerate() {
+        let is_selected = i == popup.cursor;
+        let available = target.is_available();
+
+        let (status_text, status_color) = match target.status {
+            ServerStatus::Online => ("●", Color::Green),
+            ServerStatus::Reconnecting => ("●", Color::Yellow),
+            ServerStatus::Offline => ("●", Color::Red),
+            ServerStatus::Unknown => ("○", Color::DarkGray),
+        };
+
+        let players_str = format!("{}/{}", target.players, target.max_players);
+        let full = target.players >= target.max_players as usize;
+
+        let (name_style, detail_style, cursor_sym) = if !available {
+            // Greyed out for unavailable targets
+            (
+                Style::default().fg(Color::DarkGray),
+                Style::default().fg(Color::DarkGray),
+                if is_selected { "▸ " } else { "  " },
+            )
+        } else if is_selected {
+            (
+                Style::default().fg(Color::White).bold(),
+                Style::default().fg(Color::Gray),
+                "▸ ",
+            )
+        } else {
+            (
+                Style::default().fg(Color::White),
+                Style::default().fg(Color::DarkGray),
+                "  ",
+            )
+        };
+
+        let unavail_tag = if !available {
+            if full && target.status == ServerStatus::Online {
+                Span::styled(" FULL", Style::default().fg(Color::Yellow))
+            } else if target.status == ServerStatus::Offline {
+                Span::styled(" DOWN", Style::default().fg(Color::Red))
+            } else if target.status == ServerStatus::Reconnecting {
+                Span::styled(" RECONNECTING", Style::default().fg(Color::Yellow))
+            } else {
+                Span::raw("")
+            }
+        } else {
+            Span::raw("")
+        };
+
+        let bg = if is_selected && available {
+            Style::default().bg(Color::DarkGray)
+        } else {
             Style::default()
-                .fg(Color::Black)
-                .bg(Color::Magenta)
-                .bold(),
-        )
-        .highlight_symbol("▸ ");
+        };
 
-    let mut state = ListState::default();
-    state.select(Some(popup.cursor));
-    f.render_stateful_widget(list, popup_area, &mut state);
+        lines.push(Line::styled("", bg));
+        // Overwrite the last empty line with actual spans.
+        let last = lines.last_mut().unwrap();
+        *last = Line::from(vec![
+            Span::styled(cursor_sym, name_style),
+            Span::styled(status_text, Style::default().fg(status_color)),
+            Span::styled(" ", Style::default()),
+            Span::styled(&target.name, name_style),
+            Span::styled(format!("  {}", players_str), detail_style),
+            unavail_tag,
+        ]);
+        if is_selected && available {
+            *last = last.clone().style(bg);
+        }
+    }
+
+    let block = Block::bordered()
+        .title(title)
+        .border_style(Style::default().fg(Color::Magenta));
+
+    let paragraph = Paragraph::new(lines).block(block);
+    f.render_widget(paragraph, popup_area);
 }
 
+fn draw_transfer_confirm(f: &mut ratatui::Frame, area: Rect, popup: &super::app::TransferPopup) {
+    let target = &popup.targets[popup.cursor];
+    let popup_width = 50u16.min(area.width.saturating_sub(4));
+    let popup_height = 8u16.min(area.height.saturating_sub(4));
+    let x = area.width.saturating_sub(popup_width) / 2;
+    let y = area.height.saturating_sub(popup_height) / 2;
+    let popup_area = Rect::new(x, y, popup_width, popup_height);
+
+    f.render_widget(Clear, popup_area);
+
+    let lines = vec![
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled("  Transfer ", Style::default().fg(Color::White)),
+            Span::styled(
+                &popup.player_display,
+                Style::default().fg(Color::Cyan).bold(),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("  from ", Style::default().fg(Color::White)),
+            Span::styled(
+                &popup.current_server,
+                Style::default().fg(Color::Yellow).bold(),
+            ),
+            Span::styled(" → ", Style::default().fg(Color::DarkGray)),
+            Span::styled(&target.name, Style::default().fg(Color::Green).bold()),
+        ]),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled("  Enter", Style::default().fg(Color::Yellow).bold()),
+            Span::raw(" confirm  "),
+            Span::styled("Esc", Style::default().fg(Color::Yellow).bold()),
+            Span::raw(" back"),
+        ]),
+    ];
+
+    let block = Block::bordered()
+        .title(" Confirm Transfer ")
+        .border_style(Style::default().fg(Color::Yellow));
+
+    let paragraph = Paragraph::new(lines).block(block);
+    f.render_widget(paragraph, popup_area);
+}

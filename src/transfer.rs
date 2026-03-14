@@ -1,15 +1,20 @@
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 use tokio::net::UdpSocket;
 use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
-use crate::protocol::{self, SeqTranslator};
+use crate::protocol::{
+    OobType, SeqTranslator, build_challenge_request, build_channel_disconnect,
+    build_connect_with_challenge, build_signon_reset, describe_packet, oob_type,
+    parse_challenge_response, rejection_reason, replace_connect_password,
+};
+use crate::relay::spawn_backend_relay;
 use crate::session::SessionStore;
 
 const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -17,7 +22,6 @@ const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const SIGNON_RESET_COPIES: u32 = 3;
 const SIGNON_RESET_INTERVAL: Duration = Duration::from_millis(50);
 const OOB_BUF_SIZE: usize = 4096;
-const MAX_PACKET_SIZE: usize = 1500;
 
 #[derive(Clone)]
 pub struct TransferEngine {
@@ -60,6 +64,7 @@ impl TransferEngine {
             .context("Target server not found in config")?;
         let new_backend_addr = target_server.socket_addr();
         let new_backend_name = target_server.name.clone();
+        let target_password = target_server.password.clone();
 
         info!(
             "Transfer {} → {} ({})",
@@ -91,7 +96,7 @@ impl TransferEngine {
         // Send multiple copies to tolerate UDP packet loss.
         // CNetChan deduplicates by sequence number.
         let reset_seq = last_backend_seq.wrapping_add(1);
-        let reset_pkt = protocol::build_signon_reset(reset_seq, last_client_seq);
+        let reset_pkt = build_signon_reset(reset_seq, last_client_seq);
 
         for i in 0..SIGNON_RESET_COPIES {
             self.listener
@@ -118,8 +123,16 @@ impl TransferEngine {
         let new_port = new_socket.local_addr()?.port();
 
         if let Some(ref connect_payload) = cached_connect {
+            // Inject target backend's password if configured.
+            let pw_modified;
+            let handshake_payload = if let Some(ref pw) = target_password {
+                pw_modified = replace_connect_password(connect_payload, pw);
+                pw_modified.as_ref().unwrap_or(connect_payload)
+            } else {
+                connect_payload
+            };
             match self
-                .oob_handshake(&new_socket, new_backend_addr, connect_payload)
+                .oob_handshake(&new_socket, new_backend_addr, handshake_payload)
                 .await
             {
                 Ok(()) => {
@@ -139,15 +152,9 @@ impl TransferEngine {
                     metrics::histogram!("transfer_duration_seconds", "target" => new_backend_name.clone()).record(start.elapsed().as_secs_f64());
 
                     let disconnect_seq = reset_seq.wrapping_add(1);
-                    let disconnect_pkt = protocol::build_channel_disconnect(
-                        disconnect_seq,
-                        last_client_seq,
-                        &reason,
-                    );
-                    let _ = self
-                        .listener
-                        .send_to(&disconnect_pkt, client_addr)
-                        .await;
+                    let disconnect_pkt =
+                        build_channel_disconnect(disconnect_seq, last_client_seq, &reason);
+                    let _ = self.listener.send_to(&disconnect_pkt, client_addr).await;
 
                     self.sessions.remove(&client_addr);
                     bail!("Transfer failed: OOB handshake with new backend: {:#}", e);
@@ -159,104 +166,43 @@ impl TransferEngine {
                 client_addr
             );
             metrics::counter!("transfers_total", "result" => "failed", "target" => new_backend_name.clone()).increment(1);
-            metrics::histogram!("transfer_duration_seconds", "target" => new_backend_name.clone()).record(start.elapsed().as_secs_f64());
+            metrics::histogram!("transfer_duration_seconds", "target" => new_backend_name.clone())
+                .record(start.elapsed().as_secs_f64());
             let reason = "Transfer failed: no cached auth ticket";
-            let disconnect_pkt = protocol::build_channel_disconnect(
-                reset_seq.wrapping_add(1),
-                last_client_seq,
-                reason,
-            );
-            let _ = self
-                .listener
-                .send_to(&disconnect_pkt, client_addr)
-                .await;
+            let disconnect_pkt =
+                build_channel_disconnect(reset_seq.wrapping_add(1), last_client_seq, reason);
+            let _ = self.listener.send_to(&disconnect_pkt, client_addr).await;
 
             self.sessions.remove(&client_addr);
-            bail!("Transfer failed: no cached connect payload for {}", client_addr);
+            bail!(
+                "Transfer failed: no cached connect payload for {}",
+                client_addr
+            );
         }
 
         // The injected reset used seq = last_backend_seq + 1.
         // New backend starts from seq 1, so its seq N should appear
         // as (last_backend_seq + 1 + N) to the client.
-        let old_translator = self.sessions.get_translator(&client_addr);
-        let _raw_last_backend_seq = if old_translator.is_identity() {
-            last_backend_seq
-        } else {
-            // last_backend_seq was already translated; get the raw value
-            last_backend_seq.wrapping_sub(old_translator.outgoing_offset)
-        };
-
         let new_outgoing_offset = last_backend_seq.wrapping_add(1);
         let new_incoming_offset = new_outgoing_offset;
 
         let new_translator = SeqTranslator::new(new_outgoing_offset, new_incoming_offset);
         debug!("New {}", new_translator);
 
-        // ── Step 7: Spawn new reverse relay ────────────────────────────
-        let relay_task = {
-            let backend_socket = new_socket.clone();
-            let listener = self.listener.clone();
-            let client = client_addr;
-            let translator = new_translator;
-            let expected_backend = new_backend_addr;
-            let last_backend_seq_atomic = self
-                .sessions
-                .get_last_backend_seq_atomic(&client_addr)
-                .context("Session disappeared during transfer")?;
-            let sessions = self.sessions.clone();
+        let last_backend_seq_atomic = self
+            .sessions
+            .get_last_backend_seq_atomic(&client_addr)
+            .context("Session disappeared during transfer")?;
 
-            tokio::spawn(async move {
-                let result = std::panic::AssertUnwindSafe(async {
-                    let mut buf = [0u8; MAX_PACKET_SIZE];
-                    loop {
-                        match backend_socket.recv_from(&mut buf).await {
-                            Ok((len, from)) => {
-                                if from != expected_backend {
-                                    debug!(
-                                        "Dropping stale packet from {} on relay for {}",
-                                        from, client
-                                    );
-                                    continue;
-                                }
-                                let pkt = &mut buf[..len];
-
-                                if protocol::is_channel(pkt) {
-                                    let raw_seq = protocol::read_seq(pkt);
-                                    last_backend_seq_atomic.store(
-                                        raw_seq.wrapping_add(translator.outgoing_offset),
-                                        Ordering::Release,
-                                    );
-                                }
-
-                                translator.translate_to_client(pkt);
-
-                                if let Err(e) = listener.send_to(pkt, client).await {
-                                    debug!("Reverse relay send error: {}", e);
-                                    break;
-                                }
-                                metrics::counter!("packets_relayed_total", "direction" => "backend_to_client").increment(1);
-                                metrics::counter!("bytes_relayed_total", "direction" => "backend_to_client").increment(len as u64);
-                            }
-                            Err(e) => {
-                                debug!("Reverse relay recv error: {}", e);
-                                break;
-                            }
-                        }
-                    }
-                });
-                if let Err(panic) = futures::FutureExt::catch_unwind(result).await {
-                    let msg = panic
-                        .downcast_ref::<&str>()
-                        .copied()
-                        .or_else(|| panic.downcast_ref::<String>().map(|s| s.as_str()))
-                        .unwrap_or("unknown");
-                    tracing::error!("Transfer relay for {} panicked: {}", client, msg);
-                    metrics::counter!("relay_panics_total").increment(1);
-                    sessions.remove(&client);
-                }
-            })
-        };
-
+        let relay_task = spawn_backend_relay(
+            new_socket.clone(),
+            self.listener.clone(),
+            client_addr,
+            new_backend_addr,
+            self.sessions.clone(),
+            last_backend_seq_atomic,
+            new_translator,
+        );
 
         self.sessions.complete_transfer(
             &client_addr,
@@ -273,7 +219,8 @@ impl TransferEngine {
         );
 
         metrics::counter!("transfers_total", "result" => "ok", "target" => new_backend_name.clone()).increment(1);
-        metrics::histogram!("transfer_duration_seconds", "target" => new_backend_name.clone()).record(start.elapsed().as_secs_f64());
+        metrics::histogram!("transfer_duration_seconds", "target" => new_backend_name.clone())
+            .record(start.elapsed().as_secs_f64());
 
         Ok(())
     }
@@ -286,7 +233,7 @@ impl TransferEngine {
     ) -> Result<()> {
         let mut buf = [0u8; OOB_BUF_SIZE];
 
-        let challenge_req = protocol::build_challenge_request();
+        let challenge_req = build_challenge_request();
         socket
             .send_to(&challenge_req, backend_addr)
             .await
@@ -304,16 +251,19 @@ impl TransferEngine {
                     }
                 };
                 if from != backend_addr {
-                    debug!("Handshake: ignoring packet from {} (expected {})", from, backend_addr);
+                    debug!(
+                        "Handshake: ignoring packet from {} (expected {})",
+                        from, backend_addr
+                    );
                     continue;
                 }
                 let data = &buf[..len];
-                if let Some(c) = protocol::parse_challenge_response(data) {
+                if let Some(c) = parse_challenge_response(data) {
                     return Ok::<i32, anyhow::Error>(c);
                 }
                 debug!(
                     "Handshake: ignoring non-challenge packet from backend: {}",
-                    protocol::describe_packet(data),
+                    describe_packet(data),
                 );
             }
         })
@@ -323,7 +273,7 @@ impl TransferEngine {
 
         debug!("Received challenge {} from {}", challenge, backend_addr);
 
-        let connect_pkt = protocol::build_connect_with_challenge(cached_connect_payload, challenge)
+        let connect_pkt = build_connect_with_challenge(cached_connect_payload, challenge)
             .context("Cached connect payload too short to contain challenge field")?;
 
         socket
@@ -343,27 +293,32 @@ impl TransferEngine {
                     }
                 };
                 if from != backend_addr {
-                    debug!("Handshake: ignoring packet from {} (expected {})", from, backend_addr);
+                    debug!(
+                        "Handshake: ignoring packet from {} (expected {})",
+                        from, backend_addr
+                    );
                     continue;
                 }
                 let data = &buf[..len];
                 info!(
                     "Handshake acceptance: received {} from {}",
-                    protocol::describe_packet(data),
+                    describe_packet(data),
                     from,
                 );
-                if protocol::is_connection_accepted(data) {
-                    return Ok::<(), anyhow::Error>(());
+                match oob_type(data) {
+                    Some(OobType::S2cConnection) => return Ok::<(), anyhow::Error>(()),
+                    Some(OobType::S2cReject) => {
+                        let reason =
+                            rejection_reason(data).unwrap_or_else(|| "unknown".to_string());
+                        bail!("Backend rejected connection: {}", reason);
+                    }
+                    _ => {
+                        warn!(
+                            "Handshake: unexpected packet from backend during acceptance: {}",
+                            describe_packet(data),
+                        );
+                    }
                 }
-                if protocol::is_connection_rejected(data) {
-                    let reason = protocol::rejection_reason(data)
-                        .unwrap_or_else(|| "unknown".to_string());
-                    bail!("Backend rejected connection: {}", reason);
-                }
-                warn!(
-                    "Handshake: unexpected packet from backend during acceptance: {}",
-                    protocol::describe_packet(data),
-                );
             }
         })
         .await

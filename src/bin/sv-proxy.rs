@@ -1,21 +1,23 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use tokio::net::UdpSocket;
 use tracing::info;
+use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
-use tracing_subscriber::EnvFilter;
 
-use sv_proxy::config::Config;
 use multi_server_common::file_logger;
 use multi_server_common::log_buffer::{LogBuffer, TuiLogLayer};
-use sv_proxy::protocol;
+use sv_proxy::ServerHealthMap;
+use sv_proxy::config::Config;
+use sv_proxy::health::spawn_health_checker;
+use sv_proxy::protocol::build_channel_disconnect;
 use sv_proxy::proxy::Proxy;
 use sv_proxy::session::SessionStore;
 use sv_proxy::transfer::TransferEngine;
@@ -45,6 +47,15 @@ async fn main() -> Result<()> {
         info!("Prometheus metrics on http://{}/metrics", addr);
     }
 
+    // Record process start time for uptime calculation in Prometheus
+    // (uptime = current_time - process_start_time_seconds).
+    metrics::gauge!("process_start_time_seconds").set(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64(),
+    );
+
     let config = Arc::new(ArcSwap::new(Arc::new(config)));
     let sessions = SessionStore::new();
 
@@ -66,20 +77,21 @@ async fn main() -> Result<()> {
 
     spawn_config_reloader(config_path.clone(), config.clone());
 
-    if is_tty {
-        let proxy = Proxy::new(config.clone(), sessions.clone()).await?;
-        let listener = proxy.listener();
-        let transfer_engine = TransferEngine::new(
-            sessions.clone(),
-            listener.clone(),
-            config.clone(),
-        );
+    let health_map: ServerHealthMap = Arc::new(dashmap::DashMap::new());
 
-        let _health_handle = spawn_health_checker(
-            config.clone(),
-            sessions.clone(),
-            listener.clone(),
-        );
+    let proxy = Proxy::new(config.clone(), sessions.clone()).await?;
+    let listener = proxy.listener();
+
+    let _health_handle = spawn_health_checker(
+        config.clone(),
+        sessions.clone(),
+        listener.clone(),
+        health_map.clone(),
+    );
+
+    if is_tty {
+        let transfer_engine =
+            TransferEngine::new(sessions.clone(), listener.clone(), config.clone());
 
         let proxy_handle = tokio::spawn(async move {
             if let Err(e) = proxy.run().await {
@@ -87,46 +99,38 @@ async fn main() -> Result<()> {
             }
         });
 
-        let mut app = App::new(config.clone(), sessions.clone(), log_buffer);
+        let mut app = App::new(
+            config.clone(),
+            sessions.clone(),
+            log_buffer,
+            health_map.clone(),
+        );
         app.set_transfer_engine(transfer_engine);
         tui::run_tui(app).await?;
 
         proxy_handle.abort();
-        disconnect_all_clients(&sessions, &listener, "Proxy shutting down").await;
-        info!("Shutdown complete.");
     } else {
         info!("Running in headless mode (no TTY detected)");
-        let proxy = Proxy::new(config.clone(), sessions.clone()).await?;
-        let listener = proxy.listener();
-
-        let _health_handle = spawn_health_checker(
-            config.clone(),
-            sessions.clone(),
-            listener.clone(),
-        );
-
         tokio::select! {
             result = proxy.run() => { result?; }
             _ = shutdown_signal() => {
                 info!("Received shutdown signal");
-                disconnect_all_clients(&sessions, &listener, "Proxy shutting down").await;
-                info!("Shutdown complete.");
             }
         }
     }
 
+    disconnect_all_clients(&sessions, &listener, "Proxy shutting down").await;
+    info!("Shutdown complete.");
+
     Ok(())
 }
-
 
 fn spawn_config_reloader(path: PathBuf, config: Arc<ArcSwap<Config>>) {
     #[cfg(unix)]
     {
         tokio::spawn(async move {
-            let mut sighup = tokio::signal::unix::signal(
-                tokio::signal::unix::SignalKind::hangup(),
-            )
-            .expect("Failed to register SIGHUP handler");
+            let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+                .expect("Failed to register SIGHUP handler");
 
             loop {
                 sighup.recv().await;
@@ -155,8 +159,7 @@ async fn shutdown_signal() {
 
     #[cfg(unix)]
     {
-        let mut sigterm =
-            signal::unix::signal(signal::unix::SignalKind::terminate()).unwrap();
+        let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate()).unwrap();
         tokio::select! {
             _ = signal::ctrl_c() => {}
             _ = sigterm.recv() => {}
@@ -169,11 +172,7 @@ async fn shutdown_signal() {
     }
 }
 
-async fn disconnect_all_clients(
-    sessions: &SessionStore,
-    listener: &Arc<UdpSocket>,
-    reason: &str,
-) {
+async fn disconnect_all_clients(sessions: &SessionStore, listener: &Arc<UdpSocket>, reason: &str) {
     let clients = sessions.all_client_addrs();
     if clients.is_empty() {
         return;
@@ -186,11 +185,9 @@ async fn disconnect_all_clients(
                 .last_backend_seq
                 .load(Ordering::Relaxed)
                 .wrapping_add(1);
-            let in_ack = session
-                .last_client_seq
-                .load(Ordering::Relaxed);
+            let in_ack = session.last_client_seq.load(Ordering::Relaxed);
 
-            let pkt = protocol::build_channel_disconnect(out_seq, in_ack, reason);
+            let pkt = build_channel_disconnect(out_seq, in_ack, reason);
             let _ = listener.send_to(&pkt, *client_addr).await;
         }
         sessions.remove(client_addr);
@@ -198,121 +195,8 @@ async fn disconnect_all_clients(
     }
 }
 
-fn spawn_health_checker(
-    config: Arc<ArcSwap<Config>>,
-    sessions: SessionStore,
-    listener: Arc<UdpSocket>,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut failure_counts: std::collections::HashMap<String, u32> =
-            std::collections::HashMap::new();
-
-        let probe_socket = match UdpSocket::bind("0.0.0.0:0").await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!("Failed to bind health probe socket: {}", e);
-                return;
-            }
-        };
-
-        loop {
-            let cfg = config.load();
-            let interval = Duration::from_secs(cfg.proxy.health_check_interval.max(1));
-            let max_failures = cfg.proxy.health_check_failures.max(1);
-
-            tokio::time::sleep(interval).await;
-
-            // Probe each backend
-            for server in &cfg.servers {
-                let addr = server.socket_addr();
-
-                let alive = probe_backend(&probe_socket, addr).await;
-                let count = failure_counts.entry(server.address.clone()).or_insert(0);
-
-                if alive {
-                    if *count > 0 {
-                        tracing::info!(
-                            "Backend {} ({}) is responding again after {} missed checks",
-                            server.name, server.address, count
-                        );
-                    }
-                    *count = 0;
-                    metrics::counter!("health_checks_total", "server" => server.name.clone(), "result" => "ok").increment(1);
-                } else {
-                    *count += 1;
-                    metrics::counter!("health_checks_total", "server" => server.name.clone(), "result" => "fail").increment(1);
-                    tracing::warn!(
-                        "Backend {} ({}) health check failed ({}/{})",
-                        server.name, server.address, count, max_failures
-                    );
-
-                    if *count >= max_failures {
-                        tracing::error!(
-                            "Backend {} ({}) is DOWN — disconnecting all clients",
-                            server.name, server.address
-                        );
-                        disconnect_backend_clients(
-                            &sessions, &listener, addr, &server.name,
-                        ).await;
-                        *count = 0; // Reset after disconnect so we re-detect if backend stays down
-                    }
-                }
-            }
-        }
-    })
-}
-
-async fn probe_backend(sock: &UdpSocket, addr: SocketAddr) -> bool {
-    // A2S_INFO query
-    let query = {
-        let mut q = vec![0xFF, 0xFF, 0xFF, 0xFF, b'T'];
-        q.extend_from_slice(b"Source Engine Query\0");
-        q
-    };
-
-    if sock.send_to(&query, addr).await.is_err() {
-        return false;
-    }
-
-    let mut buf = [0u8; 1500];
-    matches!(
-        tokio::time::timeout(Duration::from_secs(3), sock.recv_from(&mut buf)).await,
-        Ok(Ok(_))
-    )
-}
-
-async fn disconnect_backend_clients(
-    sessions: &SessionStore,
-    listener: &Arc<UdpSocket>,
-    backend_addr: SocketAddr,
-    backend_name: &str,
-) {
-    let clients = sessions.sessions_for_backend(backend_addr);
-    let reason = format!("Server '{}' stopped responding", backend_name);
-
-    for client_addr in &clients {
-        if let Some(session) = sessions.get_session(client_addr) {
-            let out_seq = session
-                .last_backend_seq
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .wrapping_add(1);
-            let in_ack = session
-                .last_client_seq
-                .load(std::sync::atomic::Ordering::Relaxed);
-
-            let pkt = protocol::build_channel_disconnect(out_seq, in_ack, &reason);
-            let _ = listener.send_to(&pkt, *client_addr).await;
-        }
-
-        sessions.remove(client_addr);
-        metrics::counter!("disconnects_total", "reason" => "health").increment(1);
-        tracing::info!("Disconnected client {} (backend {} down)", client_addr, backend_name);
-    }
-}
-
 fn init_tracing(is_tty: bool, log_buffer: &LogBuffer, log_dir: Option<&str>) {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info"));
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
     // Optional file-logging layer — writes to <log_dir>/YYYY/MM/DD.log on a
     // dedicated OS thread so it never blocks the async runtime.

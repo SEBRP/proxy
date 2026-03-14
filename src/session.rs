@@ -34,6 +34,7 @@ impl Session {
         backend_name: String,
         backend_socket: Arc<UdpSocket>,
         relay_task: JoinHandle<()>,
+        last_backend_seq: Arc<AtomicU32>,
     ) -> Self {
         let now = Instant::now();
         Self {
@@ -44,7 +45,7 @@ impl Session {
             relay_task,
             connected_at: now,
             last_activity: now,
-            last_backend_seq: Arc::new(AtomicU32::new(0)),
+            last_backend_seq,
             last_client_seq: Arc::new(AtomicU32::new(0)),
             cached_connect_payload: Arc::new(Mutex::new(None)),
             seq_translator: Arc::new(Mutex::new(SeqTranslator::ZERO)),
@@ -106,7 +107,9 @@ impl SessionStore {
     }
 
     pub fn get_backend_socket(&self, client_addr: &SocketAddr) -> Option<Arc<UdpSocket>> {
-        self.inner.get(client_addr).map(|s| s.backend_socket.clone())
+        self.inner
+            .get(client_addr)
+            .map(|s| s.backend_socket.clone())
     }
 
     pub fn get_backend_addr(&self, client_addr: &SocketAddr) -> Option<SocketAddr> {
@@ -155,29 +158,10 @@ impl SessionStore {
         }
     }
 
-    pub fn get_translator(&self, client_addr: &SocketAddr) -> SeqTranslator {
-        self.inner
-            .get(client_addr)
-            .map(|s| *s.seq_translator.lock().unwrap())
-            .unwrap_or(SeqTranslator::ZERO)
-    }
-
-    pub fn get_last_backend_seq_atomic(
-        &self,
-        client_addr: &SocketAddr,
-    ) -> Option<Arc<AtomicU32>> {
+    pub fn get_last_backend_seq_atomic(&self, client_addr: &SocketAddr) -> Option<Arc<AtomicU32>> {
         self.inner
             .get(client_addr)
             .map(|s| s.last_backend_seq.clone())
-    }
-
-    pub fn get_cached_connect(
-        &self,
-        client_addr: &SocketAddr,
-    ) -> Option<Vec<u8>> {
-        self.inner
-            .get(client_addr)
-            .and_then(|s| s.cached_connect_payload.lock().unwrap().clone())
     }
 
     pub fn set_cached_connect(&self, client_addr: &SocketAddr, payload: Vec<u8>) {
@@ -208,7 +192,11 @@ impl SessionStore {
     }
 
     pub fn remove(&self, client_addr: &SocketAddr) -> Option<Session> {
-        self.inner.remove(client_addr).map(|(_, s)| s)
+        self.inner.remove(client_addr).map(|(_, s)| {
+            let duration = Instant::now().duration_since(s.connected_at).as_secs_f64();
+            metrics::histogram!("session_duration_seconds").record(duration);
+            s
+        })
     }
 
     pub fn contains(&self, client_addr: &SocketAddr) -> bool {
@@ -245,6 +233,8 @@ impl SessionStore {
                     timeout.as_secs_f64(),
                     now.duration_since(session.connected_at).as_secs_f64(),
                 );
+                metrics::histogram!("session_duration_seconds")
+                    .record(now.duration_since(session.connected_at).as_secs_f64());
                 return false;
             }
             true
@@ -277,10 +267,11 @@ impl SessionStore {
     }
 
     pub fn server_counts(&self) -> Vec<(String, usize)> {
-        let mut counts: std::collections::HashMap<String, usize> =
-            std::collections::HashMap::new();
+        let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         for entry in self.inner.iter() {
-            *counts.entry(entry.value().backend_name.clone()).or_default() += 1;
+            *counts
+                .entry(entry.value().backend_name.clone())
+                .or_default() += 1;
         }
         let mut result: Vec<_> = counts.into_iter().collect();
         result.sort_by(|a, b| a.0.cmp(&b.0));
