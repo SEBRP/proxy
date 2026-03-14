@@ -1753,7 +1753,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "sv-proxy"
+name = "sv_proxy"
 version = "0.1.0"
 dependencies = [
  "anyhow",

@@ -1,5 +1,5 @@
 [package]
-name = "sv-proxy"
+name = "sv_proxy"
 version = "0.1.0"
 edition = "2024"
 description = "Source Engine thin proxy — seamless server transfers for GMod"

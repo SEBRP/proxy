@@ -51,21 +51,22 @@ address = "127.0.0.1:27016"
 default = true
 # Max players this backend can hold (proxy enforces, prevents overfill)
 max_players = 32
+# Optional backend password. When set, the proxy replaces the client's
+# password with this value in every C2S_CONNECT — both initial connections
+# and transfers. This lets you password-protect backends from direct joins
+# while keeping the proxy transparent for players.
+# password = "secret"
 
 [[server]]
 name = "darkrp-1"
 address = "127.0.0.1:27017"
 default = false
 max_players = 64
+# password = "secret"
 
 [[server]]
 name = "darkrp-2"
 address = "127.0.0.1:27018"
 default = false
 max_players = 64
-
-# [[server]]
-# name = "build"
-# address = "10.0.0.5:27015"
-# default = false
-# max_players = 32
+# password = "secret"

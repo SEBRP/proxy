@@ -6,9 +6,10 @@ use arc_swap::ArcSwap;
 use tracing::Level;
 
 use crate::config::Config;
-use multi_server_common::log_buffer::{LogBuffer, LogEntry};
 use crate::session::{SessionSnapshot, SessionStore};
 use crate::transfer::TransferEngine;
+use crate::{ServerHealthMap, ServerStatus};
+use multi_server_common::log_buffer::{LogBuffer, LogEntry};
 
 const MAX_LOG_LINES: usize = 1000;
 
@@ -44,14 +45,41 @@ pub struct ServerRow {
     pub players: usize,
     pub max_players: u32,
     pub is_default: bool,
+    pub status: ServerStatus,
+}
+
+#[derive(Debug, Clone)]
+pub struct TransferTarget {
+    pub name: String,
+    pub address: String,
+    pub players: usize,
+    pub max_players: u32,
+    pub status: ServerStatus,
+}
+
+impl TransferTarget {
+    /// A target is selectable when the server is online and has room.
+    pub fn is_available(&self) -> bool {
+        self.status == ServerStatus::Online && self.players < self.max_players as usize
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PopupState {
+    /// Choosing which server to transfer to.
+    Selecting,
+    /// Asking "are you sure?" before executing.
+    Confirming,
 }
 
 #[derive(Debug, Clone)]
 pub struct TransferPopup {
     pub player_addr: SocketAddr,
     pub player_display: String,
-    pub targets: Vec<String>,
+    pub current_server: String,
+    pub targets: Vec<TransferTarget>,
     pub cursor: usize,
+    pub state: PopupState,
 }
 
 /// TUI application state — refreshed every tick from live data
@@ -60,6 +88,7 @@ pub struct App {
     pub sessions: SessionStore,
     pub log_buffer: LogBuffer,
     pub transfer_engine: Option<TransferEngine>,
+    pub health_map: ServerHealthMap,
     pub focused: Panel,
     pub server_cursor: usize,
     pub player_cursor: usize,
@@ -73,12 +102,18 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(config: Arc<ArcSwap<Config>>, sessions: SessionStore, log_buffer: LogBuffer) -> Self {
+    pub fn new(
+        config: Arc<ArcSwap<Config>>,
+        sessions: SessionStore,
+        log_buffer: LogBuffer,
+        health_map: ServerHealthMap,
+    ) -> Self {
         Self {
             config,
             sessions,
             log_buffer,
             transfer_engine: None,
+            health_map,
             focused: Panel::Servers,
             server_cursor: 0,
             player_cursor: 0,
@@ -110,12 +145,18 @@ impl App {
                     .find(|(name, _)| name == &sc.name)
                     .map(|(_, c)| *c)
                     .unwrap_or(0);
+                let status = self
+                    .health_map
+                    .get(&sc.name)
+                    .map(|v| *v)
+                    .unwrap_or(ServerStatus::Unknown);
                 ServerRow {
                     name: sc.name.clone(),
                     address: sc.address.clone(),
                     players: player_count,
                     max_players: sc.max_players,
                     is_default: sc.default,
+                    status,
                 }
             })
             .collect();
@@ -151,20 +192,17 @@ impl App {
         match self.focused {
             Panel::Servers => {
                 if !self.servers.is_empty() {
-                    self.server_cursor =
-                        (self.server_cursor + 1).min(self.servers.len() - 1);
+                    self.server_cursor = (self.server_cursor + 1).min(self.servers.len() - 1);
                 }
             }
             Panel::Players => {
                 if !self.players.is_empty() {
-                    self.player_cursor =
-                        (self.player_cursor + 1).min(self.players.len() - 1);
+                    self.player_cursor = (self.player_cursor + 1).min(self.players.len() - 1);
                 }
             }
             Panel::Logs => {
                 if !self.logs.is_empty() {
-                    self.log_scroll =
-                        (self.log_scroll + 1).min(self.logs.len().saturating_sub(1));
+                    self.log_scroll = (self.log_scroll + 1).min(self.logs.len().saturating_sub(1));
                 }
             }
         }
@@ -185,22 +223,46 @@ impl App {
     pub fn open_transfer_popup(&mut self) {
         if let Some(player) = self.selected_player().cloned() {
             let cfg = self.config.load();
-            let targets: Vec<String> = cfg
+            let counts = self.sessions.server_counts();
+            let targets: Vec<TransferTarget> = cfg
                 .servers
                 .iter()
                 .filter(|s| s.name != player.backend_name)
-                .map(|s| s.name.clone())
+                .map(|s| {
+                    let player_count = counts
+                        .iter()
+                        .find(|(name, _)| name == &s.name)
+                        .map(|(_, c)| *c)
+                        .unwrap_or(0);
+                    let status = self
+                        .health_map
+                        .get(&s.name)
+                        .map(|v| *v)
+                        .unwrap_or(ServerStatus::Unknown);
+                    TransferTarget {
+                        name: s.name.clone(),
+                        address: s.address.clone(),
+                        players: player_count,
+                        max_players: s.max_players,
+                        status,
+                    }
+                })
                 .collect();
 
             if targets.is_empty() {
                 return; // only one server configured, nothing to transfer to
             }
 
+            // Pre-select the first available target (skip unavailable ones).
+            let initial_cursor = targets.iter().position(|t| t.is_available()).unwrap_or(0);
+
             self.transfer_popup = Some(TransferPopup {
                 player_addr: player.client_addr,
                 player_display: player.client_addr.to_string(),
+                current_server: player.backend_name.clone(),
                 targets,
-                cursor: 0,
+                cursor: initial_cursor,
+                state: PopupState::Selecting,
             });
         }
     }
@@ -209,13 +271,77 @@ impl App {
         self.transfer_popup = None;
     }
 
-    pub fn confirm_transfer(&mut self) {
-        if let Some(popup) = &self.transfer_popup {
-            let target_name = popup.targets[popup.cursor].clone();
-            let player_addr = popup.player_addr;
-            self.execute_transfer(player_addr, &target_name);
+    /// Move cursor to the next available target, wrapping around.
+    pub fn popup_cursor_down(&mut self) {
+        if let Some(popup) = &mut self.transfer_popup {
+            if popup.state != PopupState::Selecting || popup.targets.is_empty() {
+                return;
+            }
+            let len = popup.targets.len();
+            // Search forward for the next available target.
+            for offset in 1..=len {
+                let idx = (popup.cursor + offset) % len;
+                if popup.targets[idx].is_available() {
+                    popup.cursor = idx;
+                    return;
+                }
+            }
         }
-        self.transfer_popup = None;
+    }
+
+    /// Move cursor to the previous available target, wrapping around.
+    pub fn popup_cursor_up(&mut self) {
+        if let Some(popup) = &mut self.transfer_popup {
+            if popup.state != PopupState::Selecting || popup.targets.is_empty() {
+                return;
+            }
+            let len = popup.targets.len();
+            for offset in 1..=len {
+                let idx = (popup.cursor + len - offset) % len;
+                if popup.targets[idx].is_available() {
+                    popup.cursor = idx;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Enter pressed — either advance to confirmation or execute.
+    pub fn popup_enter(&mut self) {
+        let do_transfer = match &mut self.transfer_popup {
+            Some(popup) => match popup.state {
+                PopupState::Selecting => {
+                    if popup
+                        .targets
+                        .get(popup.cursor)
+                        .map_or(false, |t| t.is_available())
+                    {
+                        popup.state = PopupState::Confirming;
+                    }
+                    None
+                }
+                PopupState::Confirming => {
+                    let target = popup.targets[popup.cursor].name.clone();
+                    let addr = popup.player_addr;
+                    Some((addr, target))
+                }
+            },
+            None => None,
+        };
+        if let Some((addr, target)) = do_transfer {
+            self.execute_transfer(addr, &target);
+            self.transfer_popup = None;
+        }
+    }
+
+    /// Go back from confirmation to selection.
+    pub fn popup_back(&mut self) {
+        if let Some(popup) = &mut self.transfer_popup {
+            match popup.state {
+                PopupState::Confirming => popup.state = PopupState::Selecting,
+                PopupState::Selecting => self.transfer_popup = None,
+            }
+        }
     }
 
     /// Set the selected server as the default (in-memory via ArcSwap).
