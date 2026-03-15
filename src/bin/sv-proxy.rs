@@ -20,6 +20,7 @@ use sv_proxy::health::spawn_health_checker;
 use sv_proxy::protocol::build_channel_disconnect;
 use sv_proxy::proxy::Proxy;
 use sv_proxy::session::SessionStore;
+use sv_proxy::steam_auth;
 use sv_proxy::transfer::TransferEngine;
 use sv_proxy::tui::{self, App};
 
@@ -79,8 +80,19 @@ async fn main() -> Result<()> {
 
     let health_map: ServerHealthMap = Arc::new(dashmap::DashMap::new());
 
-    let proxy = Proxy::new(config.clone(), sessions.clone()).await?;
+    let mut proxy = Proxy::new(config.clone(), sessions.clone(), health_map.clone(), None).await?;
     let listener = proxy.listener();
+
+    // Start Steam Game Server registration if configured.
+    let steam_handle = steam_auth::spawn_steam_auth(
+        config.clone(),
+        sessions.clone(),
+        listener.clone(),
+    );
+    if let Some(ref sh) = steam_handle {
+        info!("Steam auth enabled — proxy will appear in the server browser");
+        proxy.set_steam_auth(sh.clone());
+    }
 
     let _health_handle = spawn_health_checker(
         config.clone(),
@@ -91,7 +103,7 @@ async fn main() -> Result<()> {
 
     if is_tty {
         let transfer_engine =
-            TransferEngine::new(sessions.clone(), listener.clone(), config.clone());
+            TransferEngine::new(sessions.clone(), listener.clone(), config.clone(), health_map.clone());
 
         let proxy_handle = tokio::spawn(async move {
             if let Err(e) = proxy.run().await {
@@ -106,8 +118,15 @@ async fn main() -> Result<()> {
             health_map.clone(),
         );
         app.set_transfer_engine(transfer_engine);
+        app.set_listener(listener.clone());
+        if let Some(ref sh) = steam_handle {
+            app.set_steam_auth(sh.clone());
+        }
         tui::run_tui(app).await?;
 
+        if let Some(ref sh) = steam_handle {
+            sh.request_stop();
+        }
         proxy_handle.abort();
     } else {
         info!("Running in headless mode (no TTY detected)");
@@ -116,6 +135,9 @@ async fn main() -> Result<()> {
             _ = shutdown_signal() => {
                 info!("Received shutdown signal");
             }
+        }
+        if let Some(ref sh) = steam_handle {
+            sh.request_stop();
         }
     }
 

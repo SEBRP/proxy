@@ -33,6 +33,9 @@ futures = "0.3"
 metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18.1", default-features = false, features = ["http-listener"] }
 
+# Steam Game Server registration (server browser listing)
+steamworks = "0.12"
+
 # Misc
 atty = "0.2"
 chrono = "0.4"

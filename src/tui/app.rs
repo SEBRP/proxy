@@ -3,10 +3,12 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
+use tokio::net::UdpSocket;
 use tracing::Level;
 
 use crate::config::Config;
 use crate::session::{SessionSnapshot, SessionStore};
+use crate::steam_auth::{SteamAuthHandle, SteamAuthStatus};
 use crate::transfer::TransferEngine;
 use crate::{ServerHealthMap, ServerStatus};
 use multi_server_common::log_buffer::{LogBuffer, LogEntry};
@@ -89,6 +91,8 @@ pub struct App {
     pub log_buffer: LogBuffer,
     pub transfer_engine: Option<TransferEngine>,
     pub health_map: ServerHealthMap,
+    pub steam_auth: Option<SteamAuthHandle>,
+    pub listener: Option<Arc<UdpSocket>>,
     pub focused: Panel,
     pub server_cursor: usize,
     pub player_cursor: usize,
@@ -98,6 +102,7 @@ pub struct App {
     pub players: Vec<SessionSnapshot>,
     pub logs: VecDeque<LogEntry>,
     pub transfer_popup: Option<TransferPopup>,
+    pub steam_auth_status: SteamAuthStatus,
     pub should_quit: bool,
 }
 
@@ -114,6 +119,8 @@ impl App {
             log_buffer,
             transfer_engine: None,
             health_map,
+            steam_auth: None,
+            listener: None,
             focused: Panel::Servers,
             server_cursor: 0,
             player_cursor: 0,
@@ -123,6 +130,7 @@ impl App {
             players: Vec::new(),
             logs: VecDeque::with_capacity(MAX_LOG_LINES),
             transfer_popup: None,
+            steam_auth_status: SteamAuthStatus::Stopped,
             should_quit: false,
         }
     }
@@ -131,8 +139,21 @@ impl App {
         self.transfer_engine = Some(engine);
     }
 
+    pub fn set_steam_auth(&mut self, handle: SteamAuthHandle) {
+        self.steam_auth = Some(handle);
+    }
+
+    pub fn set_listener(&mut self, listener: Arc<UdpSocket>) {
+        self.listener = Some(listener);
+    }
+
     pub fn tick(&mut self) {
         self.log_buffer.drain_into(&mut self.logs, MAX_LOG_LINES);
+
+        // Refresh Steam auth status.
+        if let Some(ref sa) = self.steam_auth {
+            self.steam_auth_status = sa.status();
+        }
 
         let cfg = self.config.load();
         let counts = self.sessions.server_counts();
@@ -381,6 +402,21 @@ impl App {
                 player_addr,
                 target_server,
             );
+        }
+    }
+
+    /// Restart the Steam auth subsystem (re-reads config).
+    pub fn restart_steam_auth(&self) {
+        if let Some(ref sa) = self.steam_auth {
+            if let Some(ref listener) = self.listener {
+                crate::steam_auth::restart_steam_auth(
+                    sa,
+                    self.config.clone(),
+                    //self.sessions.clone(),
+                    listener.clone(),
+                );
+                tracing::info!("Steam auth restart requested");
+            }
         }
     }
 }

@@ -12,6 +12,7 @@ use multi_server_common::tui as shared_tui;
 
 use super::app::{App, Panel};
 use crate::ServerStatus;
+use crate::steam_auth::SteamAuthStatus;
 
 const TICK_RATE_MS: u64 = 250;
 
@@ -62,6 +63,11 @@ pub async fn run_tui(mut app: App) -> Result<()> {
                         Panel::Logs => {}
                     },
 
+                    // Restart Steam auth server
+                    KeyCode::Char('r') if app.steam_auth.is_some() => {
+                        app.restart_steam_auth();
+                    }
+
                     _ => {}
                 }
             }
@@ -100,12 +106,31 @@ fn draw_ui(f: &mut ratatui::Frame, app: &mut App) {
 fn draw_header(f: &mut ratatui::Frame, area: Rect, app: &App) {
     let active = app.sessions.active_count();
     let total = app.sessions.total_created();
-    let title = format!(
-        " sv-proxy │ Players: {} │ Total sessions: {} ",
-        active, total
-    );
+
+    let title_spans: Vec<Span> = if app.steam_auth.is_some() {
+        let (status_text, status_color) = match app.steam_auth_status {
+            SteamAuthStatus::Online => ("online", Color::Green),
+            SteamAuthStatus::Starting => ("starting", Color::Yellow),
+            SteamAuthStatus::Error => ("error", Color::Red),
+            SteamAuthStatus::Stopped => ("stopped", Color::DarkGray),
+        };
+        vec![
+            Span::styled(
+                format!(" sv-proxy │ Players: {} │ Total sessions: {} │ Steam: ", active, total),
+                Style::default().fg(Color::Cyan),
+            ),
+            Span::styled(status_text, Style::default().fg(status_color)),
+            Span::styled(" ", Style::default().fg(Color::Cyan)),
+        ]
+    } else {
+        vec![Span::styled(
+            format!(" sv-proxy │ Players: {} │ Total sessions: {} ", active, total),
+            Style::default().fg(Color::Cyan),
+        )]
+    };
+
     let block = Block::bordered()
-        .title(title)
+        .title(Line::from(title_spans))
         .border_style(Style::default().fg(Color::Cyan));
     f.render_widget(block, area);
 }
@@ -280,6 +305,9 @@ fn draw_footer(f: &mut ratatui::Frame, area: Rect, app: &App) {
                 extra.extend(shared_tui::keybind("Enter", "transfer"));
             }
             Panel::Logs => {}
+        }
+        if app.steam_auth.is_some() {
+            extra.extend(shared_tui::keybind("r", "restart steam"));
         }
         extra.extend(shared_tui::common_keybinds());
         shared_tui::draw_log_level_bar(f, area, app.log_level, extra);

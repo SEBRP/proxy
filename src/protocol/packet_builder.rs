@@ -46,6 +46,15 @@ pub fn build_connect_with_challenge(
     Some(pkt)
 }
 
+pub fn build_oob_reject(reason: &str) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(6 + reason.len());
+    pkt.extend_from_slice(&OOB_HEADER);
+    pkt.push(OobType::S2cReject as u8);
+    pkt.extend_from_slice(reason.as_bytes());
+    pkt.push(0);
+    pkt
+}
+
 pub fn build_channel_disconnect(out_seq: u32, in_ack: u32, reason: &str) -> Vec<u8> {
     let mut packet = Vec::with_capacity(64);
     packet.extend_from_slice(&out_seq.to_le_bytes());
