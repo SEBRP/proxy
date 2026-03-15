@@ -17,6 +17,17 @@ RUN --mount=type=secret,id=git_token \
     strip target/release/sv-proxy && \
     rm ~/.netrc
 
+# ─── Steam SDK redistributable ───
+# Download steamclient.so via SteamCMD (app 1007).
+FROM steamcmd/steamcmd:ubuntu-24 AS steamcmd
+
+RUN steamcmd \
+    +@sSteamCmdForcePlatformType linux \
+    +force_install_dir /opt/steam_redist \
+    +login anonymous \
+    +app_update 1007 validate \
+    +quit
+
 # ─── Runtime stage ───
 FROM debian:trixie-slim
 
@@ -25,6 +36,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /build/target/release/sv-proxy /usr/local/bin/sv-proxy
+
+# Steamworks runtime libraries — required for Steam Game Server registration.
+# libsteam_api.so is bundled by steamworks-sys at build time.
+COPY --from=builder /build/target/release/libsteam_api.so /usr/local/lib/
+# steamclient.so is the core Steam engine, loaded at runtime.
+COPY --from=steamcmd /opt/steam_redist/linux64/steamclient.so /usr/local/lib/
+RUN ldconfig
+
 COPY config.toml /app/config.toml
 
 # The proxy port — expose as UDP only. The actual port depends on config.toml.

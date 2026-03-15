@@ -9,14 +9,16 @@ use tokio::net::UdpSocket;
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
+use crate::health::{ServerHealthMap, ServerStatus};
 use crate::protocol::{
-    MAX_PACKET_SIZE, OobType, Packet, SeqTranslator, classify, describe_packet,
+    MAX_PACKET_SIZE, OobType, Packet, SeqTranslator, build_oob_reject, classify, describe_packet,
     extract_connect_payload, hex_prefix, inject_connect_password, oob_type, read_seq,
     rewrite_info_port, sniff_disconnect,
 };
 use crate::rate_limiter::{CLEANUP_INTERVAL, ENTRY_TTL, RateLimiter};
 use crate::relay::spawn_backend_relay;
 use crate::session::{Session, SessionStore};
+use crate::steam_auth::SteamAuthHandle;
 
 pub struct Proxy {
     config: Arc<ArcSwap<Config>>,
@@ -24,10 +26,17 @@ pub struct Proxy {
     listener: Arc<UdpSocket>,
     query_socket: Arc<UdpSocket>,
     rate_limiter: Arc<RateLimiter>,
+    health_map: ServerHealthMap,
+    steam_auth: Option<SteamAuthHandle>,
 }
 
 impl Proxy {
-    pub async fn new(config: Arc<ArcSwap<Config>>, sessions: SessionStore) -> Result<Self> {
+    pub async fn new(
+        config: Arc<ArcSwap<Config>>,
+        sessions: SessionStore,
+        health_map: ServerHealthMap,
+        steam_auth: Option<SteamAuthHandle>,
+    ) -> Result<Self> {
         let cfg = config.load();
         let bind_addr: SocketAddr = cfg.proxy.bind.parse()?;
         let listener = UdpSocket::bind(bind_addr).await?;
@@ -44,11 +53,17 @@ impl Proxy {
             listener: Arc::new(listener),
             query_socket: Arc::new(query_socket),
             rate_limiter,
+            health_map,
+            steam_auth,
         })
     }
 
     pub fn listener(&self) -> Arc<UdpSocket> {
         self.listener.clone()
+    }
+
+    pub fn set_steam_auth(&mut self, handle: SteamAuthHandle) {
+        self.steam_auth = Some(handle);
     }
 
     pub async fn run(&self) -> Result<()> {
@@ -72,9 +87,11 @@ impl Proxy {
             let config = self.config.clone();
             let query_socket = self.query_socket.clone();
             let rate_limiter = self.rate_limiter.clone();
+            let health_map = self.health_map.clone();
+            let steam_auth = self.steam_auth.clone();
             join_set.spawn(async move {
                 if let Err(e) =
-                    Self::relay_worker(id, listener, sessions, config, query_socket, rate_limiter)
+                    Self::relay_worker(id, listener, sessions, config, query_socket, rate_limiter, health_map, steam_auth)
                         .await
                 {
                     tracing::error!("Relay worker {} exited with error: {}", id, e);
@@ -94,6 +111,8 @@ impl Proxy {
         config: Arc<ArcSwap<Config>>,
         query_socket: Arc<UdpSocket>,
         rate_limiter: Arc<RateLimiter>,
+        health_map: ServerHealthMap,
+        steam_auth: Option<SteamAuthHandle>,
     ) -> Result<()> {
         let mut buf = [0u8; MAX_PACKET_SIZE];
 
@@ -200,10 +219,29 @@ impl Proxy {
             // ── Unknown source ───────────────────────────────────────────────
 
             match classify(data) {
-                // A2S_INFO, A2S_PLAYER, A2S_RULES: forward statelessly.
+                // A2S_INFO, A2S_PLAYER, A2S_RULES: let Steam handle them
+                // if auth is active, otherwise forward to backend.
                 Packet::Oob(t) if t.is_query() => {
-                    Self::handle_stateless_query(&listener, &config, &query_socket, data, src_addr)
-                        .await;
+                    let handled_by_steam = if let Some(ref sa) = steam_auth {
+                        let fed = sa.feed_packet(data, src_addr);
+                        if fed {
+                            sa.drain_outgoing(&listener).await;
+                        }
+                        fed
+                    } else {
+                        false
+                    };
+
+                    if !handled_by_steam {
+                        Self::handle_stateless_query(&listener, &config, &query_socket, data, src_addr)
+                            .await;
+                    }
+
+                    // Update Steam's player count while we're here.
+                    if let Some(ref sa) = steam_auth {
+                        sa.set_player_count(sessions.active_count() as u32);
+                    }
+
                     metrics::counter!("queries_forwarded_total").increment(1);
                     continue;
                 }
@@ -228,9 +266,40 @@ impl Proxy {
 
             // ── New client connection ──────────────────────────────────
             let cfg = config.load();
-            let default_server = cfg.default_server();
-            let backend_addr = default_server.socket_addr();
-            let backend_name = default_server.name.clone();
+
+            // Pick a healthy backend: prefer the default, fall back to any online server.
+            let target_server = {
+                let default = cfg.default_server();
+                let status = health_map
+                    .get(&default.name)
+                    .map(|v| *v)
+                    .unwrap_or(ServerStatus::Unknown);
+
+                if status == ServerStatus::Offline {
+                    // Default is offline — find any online alternative.
+                    cfg.servers
+                        .iter()
+                        .find(|s| {
+                            health_map
+                                .get(&s.name)
+                                .map(|v| *v == ServerStatus::Online)
+                                .unwrap_or(false)
+                        })
+                } else {
+                    Some(default)
+                }
+            };
+
+            let Some(target_server) = target_server else {
+                warn!("Rejecting connection from {} — all servers offline", src_addr);
+                let reject = build_oob_reject("All servers are currently offline");
+                let _ = listener.send_to(&reject, src_addr).await;
+                metrics::counter!("connections_rejected_offline_total").increment(1);
+                continue;
+            };
+
+            let backend_addr = target_server.socket_addr();
+            let backend_name = target_server.name.clone();
 
             if sessions.active_count() as u32 >= cfg.proxy.max_players {
                 warn!(

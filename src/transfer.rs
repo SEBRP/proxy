@@ -9,9 +9,10 @@ use tokio::net::UdpSocket;
 use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
+use crate::health::{ServerHealthMap, ServerStatus};
 use crate::protocol::{
     OobType, SeqTranslator, build_challenge_request, build_channel_disconnect,
-    build_connect_with_challenge, build_signon_reset, describe_packet, oob_type,
+    build_connect_with_challenge, build_signon_reset, describe_packet, hex_prefix, oob_type,
     parse_challenge_response, rejection_reason, replace_connect_password,
 };
 use crate::relay::spawn_backend_relay;
@@ -28,6 +29,7 @@ pub struct TransferEngine {
     sessions: SessionStore,
     listener: Arc<UdpSocket>,
     config: Arc<ArcSwap<Config>>,
+    health_map: ServerHealthMap,
     handshake_timeout: Duration,
 }
 
@@ -36,11 +38,13 @@ impl TransferEngine {
         sessions: SessionStore,
         listener: Arc<UdpSocket>,
         config: Arc<ArcSwap<Config>>,
+        health_map: ServerHealthMap,
     ) -> Self {
         Self {
             sessions,
             listener,
             config,
+            health_map,
             handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
         }
     }
@@ -62,6 +66,19 @@ impl TransferEngine {
             .iter()
             .find(|s| s.name == target_server_name)
             .context("Target server not found in config")?;
+
+        let target_status = self
+            .health_map
+            .get(target_server_name)
+            .map(|v| *v)
+            .unwrap_or(ServerStatus::Unknown);
+        if target_status == ServerStatus::Offline {
+            bail!(
+                "Target server '{}' is offline — aborting transfer",
+                target_server_name
+            );
+        }
+
         let new_backend_addr = target_server.socket_addr();
         let new_backend_name = target_server.name.clone();
         let target_password = target_server.password.clone();
@@ -259,6 +276,11 @@ impl TransferEngine {
                 }
                 let data = &buf[..len];
                 if let Some(c) = parse_challenge_response(data) {
+                    debug!(
+                        "S2C_CHALLENGE raw ({} bytes): {}",
+                        data.len(),
+                        hex_prefix(data, data.len().min(32))
+                    );
                     return Ok::<i32, anyhow::Error>(c);
                 }
                 debug!(
@@ -275,6 +297,12 @@ impl TransferEngine {
 
         let connect_pkt = build_connect_with_challenge(cached_connect_payload, challenge)
             .context("Cached connect payload too short to contain challenge field")?;
+
+        debug!(
+            "C2S_CONNECT raw ({} bytes): {}",
+            connect_pkt.len(),
+            hex_prefix(&connect_pkt, connect_pkt.len().min(32))
+        );
 
         socket
             .send_to(&connect_pkt, backend_addr)

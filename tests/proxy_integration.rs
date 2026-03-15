@@ -11,11 +11,16 @@ use arc_swap::ArcSwap;
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
+use sv_proxy::ServerHealthMap;
 use sv_proxy::config::Config;
 use sv_proxy::protocol::{NetMessage, OOB_HEADER, OobType, build_channel_disconnect};
 use sv_proxy::proxy::Proxy;
 use sv_proxy::session::SessionStore;
 use sv_proxy::transfer::TransferEngine;
+
+fn empty_health_map() -> ServerHealthMap {
+    Arc::new(dashmap::DashMap::new())
+}
 
 /// Helper: build a Config programmatically with dynamic port assignments.
 fn make_config(proxy_port: u16, backends: &[(&str, u16, bool)]) -> String {
@@ -64,7 +69,7 @@ async fn start_proxy(toml_str: &str) -> (SessionStore, SocketAddr, tokio::task::
     let config = Config::parse(toml_str).unwrap();
     let config = Arc::new(ArcSwap::new(Arc::new(config)));
     let sessions = SessionStore::new();
-    let proxy = Proxy::new(config, sessions.clone()).await.unwrap();
+    let proxy = Proxy::new(config, sessions.clone(), empty_health_map()).await.unwrap();
     let proxy_addr = proxy.listener().local_addr().unwrap();
     let handle = tokio::spawn(async move {
         proxy.run().await.ok();
@@ -86,10 +91,11 @@ async fn start_proxy_with_transfer(
     let config = Config::parse(toml_str).unwrap();
     let config = Arc::new(ArcSwap::new(Arc::new(config)));
     let sessions = SessionStore::new();
-    let proxy = Proxy::new(config.clone(), sessions.clone()).await.unwrap();
+    let health_map = empty_health_map();
+    let proxy = Proxy::new(config.clone(), sessions.clone(), health_map.clone()).await.unwrap();
     let proxy_addr = proxy.listener().local_addr().unwrap();
     let listener = proxy.listener();
-    let transfer_engine = TransferEngine::new(sessions.clone(), listener, config)
+    let transfer_engine = TransferEngine::new(sessions.clone(), listener, config, health_map)
         .with_handshake_timeout(Duration::from_millis(500));
     let handle = tokio::spawn(async move {
         proxy.run().await.ok();
@@ -1349,7 +1355,7 @@ async fn graceful_shutdown_disconnects_clients() {
     let config = Config::parse(&toml).unwrap();
     let config = Arc::new(ArcSwap::new(Arc::new(config)));
     let sessions = SessionStore::new();
-    let proxy = Proxy::new(config, sessions.clone()).await.unwrap();
+    let proxy = Proxy::new(config, sessions.clone(), empty_health_map()).await.unwrap();
     let proxy_addr = proxy.listener().local_addr().unwrap();
     let listener = proxy.listener();
 
