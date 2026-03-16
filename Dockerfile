@@ -15,7 +15,11 @@ RUN --mount=type=secret,id=git_token \
     chmod 600 ~/.netrc && \
     CARGO_NET_GIT_FETCH_WITH_CLI=true cargo build --release && \
     strip target/release/sv-proxy && \
-    rm ~/.netrc
+    rm ~/.netrc && \
+    # steamworks-sys places libsteam_api.so in its build script output directory
+    # (target/release/build/steamworks-sys-<hash>/out/...), not in target/release/.
+    # Copy it to a well-known location so the runtime stage can pick it up.
+    find target/release/build -name "libsteam_api.so" -exec cp {} target/release/libsteam_api.so \;
 
 # ─── Steam SDK redistributable ───
 # Download steamclient.so via SteamCMD (app 1007).
@@ -38,10 +42,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder /build/target/release/sv-proxy /usr/local/bin/sv-proxy
 
 # Steamworks runtime libraries — required for Steam Game Server registration.
-# libsteam_api.so is bundled by steamworks-sys at build time.
+# The proxy registers directly with Steam via the Steamworks SDK (GameSocketShare
+# mode) — no SRCDS process needed. Both .so files must be present at runtime.
+# libsteam_api.so is the SDK API shim (built by steamworks-sys).
 COPY --from=builder /build/target/release/libsteam_api.so /usr/local/lib/
-# steamclient.so is the core Steam engine, loaded at runtime.
+# steamclient.so is the Steam engine, loaded at runtime by libsteam_api.
 COPY --from=steamcmd /opt/steam_redist/linux64/steamclient.so /usr/local/lib/
+
 RUN ldconfig
 
 COPY config.toml /app/config.toml
