@@ -18,12 +18,15 @@
 - [x] Config hot-reload (SIGHUP swaps config; parse errors logged, old config kept)
 - [x] Observability — Prometheus metrics (`metrics_bind` config) + Grafana dashboard preset
 - [x] Harden protocol parsing — all functions safe on empty/short/truncated input (no panics)
+- [x] Fix failing tests — Updated integration test call sites to pass `None` as `SteamAuthHandle` arg to `Proxy::new`
+- [x] Fix Docker build — `steamworks-sys` places `libsteam_api.so` in its build script output dir, not `target/release/`. Builder stage now uses `find` to locate it; runtime stage copies both `libsteam_api.so` (API shim) and `steamclient.so` (Steam engine) to `/usr/local/lib/`
+- [x] Steam Auth / Show up in Server — Integrated the Steamworks SDK directly via `steamworks` crate (GameSocketShare mode). The proxy registers itself with Steam's master servers — no SRCDS process needed. Hostname, map, gamemode, and max_players are all controlled by `[steam_auth]` in config.toml. Hostname supports `{players}` / `{max_players}` placeholders, updated live every 5s.
 
 ---
 
 ## Open
 
-- [x] **Steam Auth / Show up in Server** - Researched: Modern Source servers (GMod) register with Steam via the proprietary Steam CM protocol (TLS+protobuf), not raw UDP. Reimplementing this would require reverse-engineering the game server logon flow. The legacy `hl2master` UDP heartbeat still exists but doesn't list servers in the modern Steam browser for GMod. **Solution:** The default backend SRCDS already has Steamworks built-in — launch it with `+hostport 27015` (the proxy port) so Steam indexes `public_ip:27015`. This will make the proxy show up in the server list and players can find it. The Server can be registered to be part of the Proxys Known Servers but normally no players should be routed here (This is an administrative server). Also no Addons / anything is needed for this server
+- check again if transfer is working, if not provide the logs here for debugging purposes
 
 ### Production
 

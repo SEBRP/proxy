@@ -69,7 +69,7 @@ async fn start_proxy(toml_str: &str) -> (SessionStore, SocketAddr, tokio::task::
     let config = Config::parse(toml_str).unwrap();
     let config = Arc::new(ArcSwap::new(Arc::new(config)));
     let sessions = SessionStore::new();
-    let proxy = Proxy::new(config, sessions.clone(), empty_health_map()).await.unwrap();
+    let proxy = Proxy::new(config, sessions.clone(), empty_health_map(), None).await.unwrap();
     let proxy_addr = proxy.listener().local_addr().unwrap();
     let handle = tokio::spawn(async move {
         proxy.run().await.ok();
@@ -92,7 +92,7 @@ async fn start_proxy_with_transfer(
     let config = Arc::new(ArcSwap::new(Arc::new(config)));
     let sessions = SessionStore::new();
     let health_map = empty_health_map();
-    let proxy = Proxy::new(config.clone(), sessions.clone(), health_map.clone()).await.unwrap();
+    let proxy = Proxy::new(config.clone(), sessions.clone(), health_map.clone(), None).await.unwrap();
     let proxy_addr = proxy.listener().local_addr().unwrap();
     let listener = proxy.listener();
     let transfer_engine = TransferEngine::new(sessions.clone(), listener, config, health_map)
@@ -1355,7 +1355,7 @@ async fn graceful_shutdown_disconnects_clients() {
     let config = Config::parse(&toml).unwrap();
     let config = Arc::new(ArcSwap::new(Arc::new(config)));
     let sessions = SessionStore::new();
-    let proxy = Proxy::new(config, sessions.clone(), empty_health_map()).await.unwrap();
+    let proxy = Proxy::new(config, sessions.clone(), empty_health_map(), None).await.unwrap();
     let proxy_addr = proxy.listener().local_addr().unwrap();
     let listener = proxy.listener();
 
