@@ -250,14 +250,14 @@ impl Proxy {
                             let count = sessions.active_count().min(255) as u8;
                             let max_p = steam_cfg
                                 .effective_max_players(cfg.proxy.max_players)
-                                .max(130) as u8; // for testing purposes
+                                .min(128) as u8; // for testing purposes
                             let hostname = steam_cfg.resolve_hostname(count as u32, max_p as u32);
                             let port = listener.local_addr().map(|a| a.port()).unwrap_or(27015);
                             let pkt = build_a2s_info_response(
                                 &hostname,
                                 &steam_cfg.map,
                                 &steam_cfg.gamemode,
-                                count + 10,
+                                count + 60,
                                 max_p,
                                 &steam_cfg.version,
                                 port,
