@@ -37,7 +37,7 @@ rate_limit_per_ip = 3
 
 # Directory for daily log files (YYYY/MM/DD.log).
 # Logs are written on a dedicated thread so proxy performance isn't affected.
-# log_dir = "logs"
+log_dir = "logs"
 
 # =============================================================================
 # Backend servers
@@ -70,3 +70,24 @@ address = "127.0.0.1:27018"
 default = false
 max_players = 64
 # password = "secret"
+
+# =============================================================================
+# Steam authentication
+# Enables server browser listing and Steam query responses.
+# Remove this section to disable Steam auth entirely.
+# =============================================================================
+
+[steam_auth]
+# Game Server Login Token — obtain from https://steamcommunity.com/dev/managegameservers (App ID 4000)
+# Leave empty to log on anonymously.
+gslt = ""
+
+# Server browser display name. Supports {players} and {max_players} placeholders.
+# hostname = "sv-proxy [{players}/{max_players}]"
+
+# Map and gamemode shown in the server browser.
+# map = "gm_construct"
+# gamemode = "sandbox"
+
+# Override max players shown in server browser (defaults to proxy.max_players).
+# max_players = 128
