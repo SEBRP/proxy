@@ -13,7 +13,7 @@
 
 use std::cell::RefCell;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -30,11 +30,6 @@ const CALLBACK_INTERVAL: Duration = Duration::from_millis(100);
 
 /// How often we refresh the hostname (player count may change).
 const HOSTNAME_UPDATE_INTERVAL: Duration = Duration::from_secs(5);
-
-/// GMod App ID.
-const GMOD_APP_ID: u32 = 4000;
-
-// ── Public handle shared with the proxy ─────────────────────────────
 
 /// Status of the Steam auth subsystem, displayed in the TUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +78,9 @@ struct SteamAuthInner {
     /// Current connected player count — written by the proxy, read by
     /// the hostname updater.
     player_count: AtomicU32,
+    /// Server Steam ID assigned by Steam after logon. Zero until the
+    /// `SteamServersConnected` callback fires.
+    steam_id: AtomicU64,
 }
 
 impl SteamAuthHandle {
@@ -103,6 +101,12 @@ impl SteamAuthHandle {
             SteamAuthStatus::Error => 3,
         };
         self.inner.status.store(v, Ordering::Relaxed);
+    }
+
+    /// Server Steam ID assigned by Steam after logon. Returns 0 until
+    /// the server has successfully connected to Steam master servers.
+    pub fn steam_id(&self) -> u64 {
+        self.inner.steam_id.load(Ordering::Relaxed)
     }
 
     /// Update the player count used for hostname placeholders.
@@ -148,6 +152,7 @@ impl SteamAuthHandle {
 
         for (addr, data) in packets {
             let dest = SocketAddr::V4(addr);
+            debug!("Steam auth: outgoing {} bytes → {}", data.len(), dest);
             if let Err(e) = socket.send_to(&data, dest).await {
                 debug!("Steam auth: failed to send outgoing packet to {}: {}", dest, e);
             }
@@ -184,6 +189,7 @@ pub fn spawn_steam_auth(
             status: std::sync::atomic::AtomicU8::new(0),
             stop: AtomicBool::new(false),
             player_count: AtomicU32::new(0),
+            steam_id: AtomicU64::new(0),
         }),
     };
 
@@ -191,12 +197,25 @@ pub fn spawn_steam_auth(
     let cfg2 = config.clone();
     let listener2 = listener.clone();
 
+    // Capture the tokio Handle *before* spawning — try_current() does NOT
+    // propagate to OS threads, so we must pass it explicitly.
+    let rt = tokio::runtime::Handle::current();
+
+    // Self-query test: 15 s after startup, send A2S_INFO to our own port and
+    // verify that Steam responds.  Logged at INFO/WARN so it's visible without
+    // DEBUG mode.  Helps diagnose server-browser visibility issues.
+    let bind_addr = config.load().proxy.bind.clone();
+    rt.spawn(async move {
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        self_query_test(&bind_addr).await;
+    });
+
     // The Steamworks SDK callback pump must run on a dedicated OS thread
     // (it's not async-safe and must not be blocked by the tokio runtime).
     std::thread::Builder::new()
         .name("steam-auth".into())
         .spawn(move || {
-            steam_auth_thread(h, cfg2, listener2);
+            steam_auth_thread(h, cfg2, listener2, rt);
         })
         .expect("Failed to spawn steam-auth thread");
 
@@ -215,6 +234,8 @@ pub fn restart_steam_auth(
     // Reset state for the new loop.
     let h = handle.clone();
 
+    let rt = tokio::runtime::Handle::current();
+
     std::thread::Builder::new()
         .name("steam-auth".into())
         .spawn(move || {
@@ -224,7 +245,7 @@ pub fn restart_steam_auth(
 
             // Reset stop flag for the new loop.
             h.inner.stop.store(false, Ordering::Release);
-            steam_auth_thread(h, config, listener);
+            steam_auth_thread(h, config, listener, rt);
         })
         .expect("Failed to spawn steam-auth thread");
 }
@@ -233,6 +254,7 @@ fn steam_auth_thread(
     handle: SteamAuthHandle,
     config: Arc<ArcSwap<Config>>,
     listener: Arc<UdpSocket>,
+    rt: tokio::runtime::Handle,
 ) {
     handle.set_status(SteamAuthStatus::Starting);
 
@@ -311,21 +333,6 @@ fn steam_auth_thread(
     let initial_hostname = steam_cfg.resolve_hostname(0, max_players);
     server.set_server_name(&initial_hostname);
 
-    // Register callbacks for connection status logging.
-    // These fire during run_callbacks() in the loop below.
-    let _cb_connected = server.register_callback(|_: SteamServersConnected| {
-        info!("Steam auth: connected to Steam master servers — server is now listed");
-    });
-    let _cb_disconnected = server.register_callback(|e: SteamServersDisconnected| {
-        warn!("Steam auth: disconnected from Steam master servers (reason: {:?})", e.reason);
-    });
-    let _cb_failure = server.register_callback(|e: SteamServerConnectFailure| {
-        error!(
-            "Steam auth: connection to Steam master servers failed (reason: {:?}, still_retrying: {})",
-            e.reason, e.still_retrying
-        );
-    });
-
     // Log on with GSLT.
     if steam_cfg.gslt.is_empty() {
         info!("Steam auth: logging on anonymously (no GSLT)");
@@ -335,10 +342,6 @@ fn steam_auth_thread(
         server.log_on(&steam_cfg.gslt);
     }
 
-    // NOTE: set_advertise_server_active is called here optimistically.
-    // The SteamServersConnected callback above will log when Steam actually
-    // confirms the server is listed. If logon fails, SteamServerConnectFailure
-    // will fire instead.
     server.set_advertise_server_active(true);
 
     // Store the server object so the proxy can feed packets.
@@ -348,23 +351,13 @@ fn steam_auth_thread(
     }
 
     handle.set_status(SteamAuthStatus::Online);
-    info!("Steam Game Server registered — hostname: \"{}\" — waiting for Steam master server connection", initial_hostname);
+    info!("Steam Game Server registered — hostname: \"{}\"", initial_hostname);
     metrics::counter!("steam_auth_starts_total").increment(1);
 
     // ── Callback pump loop ──────────────────────────────────────────
     let mut hostname_timer = std::time::Instant::now();
     let mut last_player_count: u32 = 0;
 
-    // We need a tokio runtime handle to call async drain_outgoing.
-    // The listener was created inside the tokio runtime, so we can
-    // get a handle to it.
-    let rt = tokio::runtime::Handle::try_current()
-        .or_else(|_| {
-            // If we're on a bare thread, try to get a runtime handle
-            // from the environment.  This shouldn't happen in practice
-            // since we spawn from within tokio context.
-            Err(())
-        });
 
     loop {
         if handle.is_stop_requested() {
@@ -377,11 +370,19 @@ fn steam_auth_thread(
             let guard = handle.inner.server.lock().unwrap();
             if let Some(ref server) = *guard {
                 server.run_callbacks();
+                // Cache the Steam ID once it is assigned (non-zero after logon).
+                if handle.inner.steam_id.load(Ordering::Relaxed) == 0 {
+                    let sid = server.steam_id().raw();
+                    if sid != 0 {
+                        handle.inner.steam_id.store(sid, Ordering::Relaxed);
+                        info!("Steam auth: server Steam ID assigned: {}", sid);
+                    }
+                }
             }
         }
 
-        // Drain outgoing packets.
-        if let Ok(ref rt) = rt {
+        // Drain outgoing packets queued by Steam (heartbeats, A2S responses, etc.).
+        {
             let h = handle.clone();
             let sock = listener.clone();
             rt.block_on(async { h.drain_outgoing(&sock).await });
@@ -425,4 +426,64 @@ fn steam_auth_thread(
 
     handle.set_status(SteamAuthStatus::Stopped);
     info!("Steam Game Server shut down");
+}
+
+// ── Self-query diagnostic ────────────────────────────────────────────
+
+/// Send an A2S_INFO query to our own listener port and check that we get a
+/// response.  Runs once, 15 s after Steam auth starts.  Helps confirm that
+/// the server is responding to queries (required for server-browser listing).
+async fn self_query_test(bind_addr: &str) {
+    use tokio::net::UdpSocket as TUdpSocket;
+
+    let target: SocketAddr = match bind_addr.parse() {
+        Ok(a) => a,
+        Err(_) => {
+            warn!("Self-query: cannot parse bind address '{}' — skipping", bind_addr);
+            return;
+        }
+    };
+
+    let sock = match TUdpSocket::bind("0.0.0.0:0").await {
+        Ok(s) => s,
+        Err(e) => {
+            warn!("Self-query: failed to bind socket: {}", e);
+            return;
+        }
+    };
+
+    // A2S_INFO payload: OOB header + 'T' + "Source Engine Query\0"
+    let query: &[u8] = b"\xFF\xFF\xFF\xFFTSource Engine Query\0";
+    if let Err(e) = sock.send_to(query, target).await {
+        warn!("Self-query: failed to send A2S_INFO to {}: {}", target, e);
+        return;
+    }
+
+    let mut buf = [0u8; 1500];
+    match tokio::time::timeout(Duration::from_secs(3), sock.recv_from(&mut buf)).await {
+        Ok(Ok((len, from))) => {
+            // S2C_INFO starts with FF FF FF FF 49 ('I')
+            if len >= 5 && buf[..4] == [0xFF, 0xFF, 0xFF, 0xFF] && buf[4] == b'I' {
+                info!(
+                    "Self-query OK: received S2C_INFO ({} bytes) from {} — \
+                     server should be visible in browser",
+                    len, from
+                );
+            } else {
+                warn!(
+                    "Self-query: got unexpected response ({} bytes, type=0x{:02X}) from {} — \
+                     Steam may not be handling A2S_INFO",
+                    len,
+                    buf.get(4).copied().unwrap_or(0),
+                    from
+                );
+            }
+        }
+        Ok(Err(e)) => warn!("Self-query: recv error: {}", e),
+        Err(_) => warn!(
+            "Self-query: no response from {} within 3 s — \
+             Steam SDK may not be handling A2S_INFO (check DEBUG logs for 'Steam out:')",
+            target
+        ),
+    }
 }

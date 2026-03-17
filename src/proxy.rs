@@ -1,24 +1,32 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use arc_swap::ArcSwap;
+use dashmap::DashMap;
 use tokio::net::UdpSocket;
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
 use crate::health::{ServerHealthMap, ServerStatus};
 use crate::protocol::{
-    MAX_PACKET_SIZE, OobType, Packet, SeqTranslator, classify, describe_packet,
-    extract_connect_payload, hex_prefix, inject_connect_password, oob_type, read_seq,
-    rewrite_info_port, sniff_disconnect,
+    MAX_PACKET_SIZE, OobType, Packet, SeqTranslator, build_oob_reject_with_challenge,
+    build_s2c_challenge, classify, describe_packet, extract_connect_challenge,
+    extract_connect_payload, extract_getchallenge_client_challenge, hex_prefix,
+    inject_connect_password, oob_type, read_seq, rewrite_info_port, sniff_disconnect,
 };
 use crate::rate_limiter::{CLEANUP_INTERVAL, ENTRY_TTL, RateLimiter};
 use crate::relay::spawn_backend_relay;
 use crate::session::{Session, SessionStore};
 use crate::steam_auth::SteamAuthHandle;
+
+/// How long a pending offline challenge is valid before being discarded.
+const OFFLINE_CHALLENGE_TTL: Duration = Duration::from_secs(30);
+
+/// IP → (server_challenge, issued_at) for clients hitting an offline server.
+type PendingChallenges = Arc<DashMap<IpAddr, (i32, Instant)>>;
 
 pub struct Proxy {
     config: Arc<ArcSwap<Config>>,
@@ -28,6 +36,7 @@ pub struct Proxy {
     rate_limiter: Arc<RateLimiter>,
     health_map: ServerHealthMap,
     steam_auth: Option<SteamAuthHandle>,
+    pending_challenges: PendingChallenges,
 }
 
 impl Proxy {
@@ -55,6 +64,7 @@ impl Proxy {
             rate_limiter,
             health_map,
             steam_auth,
+            pending_challenges: Arc::new(DashMap::new()),
         })
     }
 
@@ -81,6 +91,15 @@ impl Proxy {
             }
         });
 
+        // Periodic cleanup of stale offline challenges.
+        let pc = self.pending_challenges.clone();
+        join_set.spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                pc.retain(|_, (_, issued_at)| issued_at.elapsed() < OFFLINE_CHALLENGE_TTL);
+            }
+        });
+
         for id in 0..worker_count {
             let listener = self.listener.clone();
             let sessions = self.sessions.clone();
@@ -89,9 +108,10 @@ impl Proxy {
             let rate_limiter = self.rate_limiter.clone();
             let health_map = self.health_map.clone();
             let steam_auth = self.steam_auth.clone();
+            let pending_challenges = self.pending_challenges.clone();
             join_set.spawn(async move {
                 if let Err(e) =
-                    Self::relay_worker(id, listener, sessions, config, query_socket, rate_limiter, health_map, steam_auth)
+                    Self::relay_worker(id, listener, sessions, config, query_socket, rate_limiter, health_map, steam_auth, pending_challenges)
                         .await
                 {
                     tracing::error!("Relay worker {} exited with error: {}", id, e);
@@ -113,6 +133,7 @@ impl Proxy {
         rate_limiter: Arc<RateLimiter>,
         health_map: ServerHealthMap,
         steam_auth: Option<SteamAuthHandle>,
+        pending_challenges: PendingChallenges,
     ) -> Result<()> {
         let mut buf = [0u8; MAX_PACKET_SIZE];
 
@@ -247,6 +268,30 @@ impl Proxy {
                 }
                 // Only create a session for A2S_GETCHALLENGE (real handshake start).
                 Packet::Oob(OobType::A2sGetChallenge) => {}
+                // Client responded to our offline challenge — send the reject popup.
+                Packet::Oob(OobType::C2sConnect) => {
+                    if let Some(entry) = pending_challenges.get(&src_addr.ip()) {
+                        let (server_challenge, issued_at) = *entry;
+                        drop(entry);
+                        if issued_at.elapsed() < OFFLINE_CHALLENGE_TTL {
+                            if let Some(echoed) = extract_connect_challenge(data) {
+                                if echoed == server_challenge {
+                                    pending_challenges.remove(&src_addr.ip());
+                                    let cfg = config.load();
+                                    let msg = cfg.proxy.offline_message.as_deref()
+                                        .unwrap_or("The server is currently offline. Please try again later.");
+                                    let reject = build_oob_reject_with_challenge(server_challenge, msg);
+                                    let _ = listener.send_to(&reject, src_addr).await;
+                                    info!("Sent offline reject popup to {}", src_addr);
+                                    metrics::counter!("connections_rejected_offline_total").increment(1);
+                                }
+                            }
+                        } else {
+                            pending_challenges.remove(&src_addr.ip());
+                        }
+                    }
+                    continue;
+                }
                 _ => {
                     debug!(
                         "Dropping non-handshake packet from unknown source {} (len={}, first_byte=0x{:02X})",
@@ -292,11 +337,26 @@ impl Proxy {
 
             let Some(target_server) = target_server else {
                 warn!("Rejecting connection from {} — all servers offline", src_addr);
-                // Drop silently: sending S2C_REJECT at the A2S_GETCHALLENGE stage
-                // causes the client to log "didn't match my challenge" and loop
-                // forever, because no challenge has been issued yet. A silent drop
-                // causes a clean "Connection failed after N retries" on the client.
-                metrics::counter!("connections_rejected_offline_total").increment(1);
+                // Issue a challenge so we can reject with a popup on C2S_CONNECT.
+                // Sending S2C_REJECT directly at A2S_GETCHALLENGE time is ignored
+                // by the client ("didn't match my challenge") because m_nChallengeNr
+                // is not set yet. The two-step flow (challenge → reject) shows the
+                // proper "server is offline" dialog.
+                let client_challenge = extract_getchallenge_client_challenge(data).unwrap_or(0);
+                // Cheap non-cryptographic challenge — just needs to be unpredictable enough
+                // to prevent spoofed C2S_CONNECT packets from triggering the reject popup.
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .subsec_nanos();
+                let server_challenge = (nanos as i32)
+                    ^ (src_addr.port() as i32).wrapping_shl(16)
+                    ^ client_challenge.wrapping_mul(0x5851F42D_u32 as i32);
+                pending_challenges.insert(src_addr.ip(), (server_challenge, Instant::now()));
+                let server_steam_id = steam_auth.as_ref().map_or(0u64, |sa| sa.steam_id());
+                let challenge_pkt = build_s2c_challenge(server_challenge, client_challenge, server_steam_id);
+                let _ = listener.send_to(&challenge_pkt, src_addr).await;
+                debug!("Issued offline challenge {} to {}", server_challenge, src_addr);
                 continue;
             };
 
