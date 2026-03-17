@@ -133,6 +133,7 @@ fn push_cstring(buf: &mut Vec<u8>, s: &str) {
 pub fn build_a2s_info_response(
     name: &str,
     map: &str,
+    gamemode: &str,
     players: u8,
     max_players: u8,
     version: &str,
@@ -142,10 +143,10 @@ pub fn build_a2s_info_response(
     pkt.extend_from_slice(&OOB_HEADER);
     pkt.push(OobType::S2cInfo as u8); // 'I'
     pkt.push(SOURCE_PROTOCOL_VERSION);
-    push_cstring(&mut pkt, name);           // server name
-    push_cstring(&mut pkt, map);            // map
-    push_cstring(&mut pkt, "garrysmod");    // folder
-    push_cstring(&mut pkt, "Garry's Mod"); // game description
+    push_cstring(&mut pkt, name);     // server name
+    push_cstring(&mut pkt, map);      // map
+    push_cstring(&mut pkt, "garrysmod"); // folder
+    push_cstring(&mut pkt, gamemode); // game description — "Game" column in server browser
     pkt.extend_from_slice(&GMOD_APP_ID.to_le_bytes());
     pkt.push(players);
     pkt.push(max_players);

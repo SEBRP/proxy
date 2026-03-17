@@ -256,6 +256,7 @@ impl Proxy {
                             let pkt = build_a2s_info_response(
                                 &hostname,
                                 &steam_cfg.map,
+                                &steam_cfg.gamemode,
                                 count + 10,
                                 max_p,
                                 &steam_cfg.version,
