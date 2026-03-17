@@ -93,3 +93,8 @@ gslt = ""
 
 # Override max players shown in server browser (defaults to proxy.max_players).
 # max_players = 128
+
+# Game version string reported to Steam. Must match the current GMod version
+# or the server will appear as outdated in the browser.
+# Find the correct value by running `version` in a vanilla GMod server console.
+# version = "2024.10.01"

@@ -91,6 +91,13 @@ pub struct SteamAuthConfig {
     /// When omitted, the value from `[proxy]` is used at runtime.
     #[serde(default)]
     pub max_players: Option<u32>,
+
+    /// Game version string reported to the Steam master servers.
+    /// Must match the current GMod version or the server will appear
+    /// as "outdated" in the browser.  Find the correct value by running
+    /// `version` in a vanilla GMod server console (e.g. `"2024.10.01"`).
+    #[serde(default = "default_game_version")]
+    pub version: String,
 }
 
 fn default_hostname() -> String {
@@ -103,6 +110,10 @@ fn default_map() -> String {
 
 fn default_gamemode() -> String {
     "sandbox".to_string()
+}
+
+fn default_game_version() -> String {
+    "1".to_string()
 }
 
 impl SteamAuthConfig {
