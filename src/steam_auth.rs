@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use steamworks::{Server, ServerMode, QUERY_PORT_SHARED};
+use steamworks::{Server, ServerMode, SteamServerConnectFailure, SteamServersConnected, SteamServersDisconnected, QUERY_PORT_SHARED};
 use tokio::net::UdpSocket;
 use tracing::{debug, error, info, warn};
 
@@ -240,15 +240,11 @@ fn steam_auth_thread(
     let steam_cfg = match cfg.steam_auth.as_ref() {
         Some(c) => c.clone(),
         None => {
+            warn!("Steam auth: [steam_auth] section missing from config, not starting");
             handle.set_status(SteamAuthStatus::Stopped);
             return;
         }
     };
-
-    // Write steam_appid.txt next to the binary (required by Steamworks SDK).
-    if let Err(e) = std::fs::write("steam_appid.txt", GMOD_APP_ID.to_string()) {
-        warn!("Failed to write steam_appid.txt: {} (non-fatal, SDK may still work)", e);
-    }
 
     let game_port = cfg
         .proxy
@@ -257,9 +253,24 @@ fn steam_auth_thread(
         .map(|a| a.port())
         .unwrap_or(27015);
 
+    // Log environment details to help diagnose init failures.
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "<unknown>".into());
+    let appid_exists = std::path::Path::new("steam_appid.txt").exists();
+    let steamclient_exists = std::path::Path::new("/root/.steam/sdk64/steamclient.so").exists();
+    let lib_steamclient_exists = std::path::Path::new("/usr/local/lib/steamclient.so").exists();
+    let lib_steam_api_exists = std::path::Path::new("/usr/local/lib/libsteam_api.so").exists();
+
     info!(
-        "Initializing Steam Game Server on port {} (GameSocketShare mode)",
-        game_port
+        cwd,
+        appid_exists,
+        steamclient_exists,
+        lib_steamclient_exists,
+        lib_steam_api_exists,
+        game_port,
+        gslt_set = !steam_cfg.gslt.is_empty(),
+        "Initializing Steam Game Server (GameSocketShare mode)"
     );
 
     let (server, _single_client) = match Server::init(
@@ -269,9 +280,18 @@ fn steam_auth_thread(
         ServerMode::AuthenticationAndSecure,
         "1.0.0",
     ) {
-        Ok(s) => s,
+        Ok(s) => {
+            info!("Steam Game Server SDK initialized successfully");
+            s
+        }
         Err(e) => {
-            error!("Steam Game Server init failed: {:?}", e);
+            error!(
+                ?e,
+                cwd,
+                appid_exists,
+                steamclient_exists,
+                "Steam Game Server init failed — check that steam_appid.txt and steamclient.so are present"
+            );
             handle.set_status(SteamAuthStatus::Error);
             return;
         }
@@ -291,6 +311,21 @@ fn steam_auth_thread(
     let initial_hostname = steam_cfg.resolve_hostname(0, max_players);
     server.set_server_name(&initial_hostname);
 
+    // Register callbacks for connection status logging.
+    // These fire during run_callbacks() in the loop below.
+    let _cb_connected = server.register_callback(|_: SteamServersConnected| {
+        info!("Steam auth: connected to Steam master servers — server is now listed");
+    });
+    let _cb_disconnected = server.register_callback(|e: SteamServersDisconnected| {
+        warn!("Steam auth: disconnected from Steam master servers (reason: {:?})", e.reason);
+    });
+    let _cb_failure = server.register_callback(|e: SteamServerConnectFailure| {
+        error!(
+            "Steam auth: connection to Steam master servers failed (reason: {:?}, still_retrying: {})",
+            e.reason, e.still_retrying
+        );
+    });
+
     // Log on with GSLT.
     if steam_cfg.gslt.is_empty() {
         info!("Steam auth: logging on anonymously (no GSLT)");
@@ -300,6 +335,10 @@ fn steam_auth_thread(
         server.log_on(&steam_cfg.gslt);
     }
 
+    // NOTE: set_advertise_server_active is called here optimistically.
+    // The SteamServersConnected callback above will log when Steam actually
+    // confirms the server is listed. If logon fails, SteamServerConnectFailure
+    // will fire instead.
     server.set_advertise_server_active(true);
 
     // Store the server object so the proxy can feed packets.
@@ -309,7 +348,7 @@ fn steam_auth_thread(
     }
 
     handle.set_status(SteamAuthStatus::Online);
-    info!("Steam Game Server registered — hostname: \"{}\"", initial_hostname);
+    info!("Steam Game Server registered — hostname: \"{}\" — waiting for Steam master server connection", initial_hostname);
     metrics::counter!("steam_auth_starts_total").increment(1);
 
     // ── Callback pump loop ──────────────────────────────────────────

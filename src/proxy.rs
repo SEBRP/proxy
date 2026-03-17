@@ -11,7 +11,7 @@ use tracing::{debug, info, warn};
 use crate::config::Config;
 use crate::health::{ServerHealthMap, ServerStatus};
 use crate::protocol::{
-    MAX_PACKET_SIZE, OobType, Packet, SeqTranslator, build_oob_reject, classify, describe_packet,
+    MAX_PACKET_SIZE, OobType, Packet, SeqTranslator, classify, describe_packet,
     extract_connect_payload, hex_prefix, inject_connect_password, oob_type, read_seq,
     rewrite_info_port, sniff_disconnect,
 };
@@ -292,8 +292,10 @@ impl Proxy {
 
             let Some(target_server) = target_server else {
                 warn!("Rejecting connection from {} — all servers offline", src_addr);
-                let reject = build_oob_reject("All servers are currently offline");
-                let _ = listener.send_to(&reject, src_addr).await;
+                // Drop silently: sending S2C_REJECT at the A2S_GETCHALLENGE stage
+                // causes the client to log "didn't match my challenge" and loop
+                // forever, because no challenge has been issued yet. A silent drop
+                // causes a clean "Connection failed after N retries" on the client.
                 metrics::counter!("connections_rejected_offline_total").increment(1);
                 continue;
             };

@@ -55,6 +55,11 @@ RUN ldconfig && \
 
 COPY config.toml /app/config.toml
 
+# Steamworks SDK requires steam_appid.txt in the working directory.
+RUN echo "4000" > /app/steam_appid.txt
+
+WORKDIR /app
+
 # The proxy port — expose as UDP only. The actual port depends on config.toml.
 EXPOSE 27015/udp
 # Prometheus metrics (HTTP) — scraped by Prometheus on the internal network.
