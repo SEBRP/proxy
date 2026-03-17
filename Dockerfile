@@ -49,7 +49,9 @@ COPY --from=builder /build/target/release/libsteam_api.so /usr/local/lib/
 # steamclient.so is the Steam engine, loaded at runtime by libsteam_api.
 COPY --from=steamcmd /opt/steam_redist/linux64/steamclient.so /usr/local/lib/
 
-RUN ldconfig
+RUN ldconfig && \
+    mkdir -p /root/.steam/sdk64 && \
+    ln -s /usr/local/lib/steamclient.so /root/.steam/sdk64/steamclient.so
 
 COPY config.toml /app/config.toml
 
