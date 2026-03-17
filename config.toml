@@ -6,6 +6,8 @@
 # Address the proxy listens on (clients connect here)
 bind = "0.0.0.0:27015"
 
+offline_message = "The server is currently offline. Please try again later."
+
 # Maximum concurrent player connections
 max_players = 128
 

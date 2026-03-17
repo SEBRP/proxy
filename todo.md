@@ -22,8 +22,15 @@
 - [x] Fix Docker build — `steamworks-sys` places `libsteam_api.so` in its build script output dir, not `target/release/`. Builder stage now uses `find` to locate it; runtime stage copies both `libsteam_api.so` (API shim) and `steamclient.so` (Steam engine) to `/usr/local/lib/`
 - [x] Steam Auth / Show up in Server — Integrated the Steamworks SDK directly via `steamworks` crate (GameSocketShare mode). The proxy registers itself with Steam's master servers — no SRCDS process needed. Hostname, map, gamemode, and max_players are all controlled by `[steam_auth]` in config.toml. Hostname supports `{players}` / `{max_players}` placeholders, updated live every 5s.
 
-- [ ] Server still isnt shown in gmod server list
-
+- offline rejection
+  - Logs:
+    21:11:13 WARN  Rejecting connection from 46.165.179.90:55436 — all servers offline
+    21:11:13 DEBUG Issued offline challenge -641392039 to 46.165.179.90:55436
+  - client shows
+    Server has not updated to the most recent version.
+  - there was no value defined for the offline message in the config
+  - looks like the client didnt accept the server challenge and therefore didnt even try to send the C2S Connect where he would have received the offline message.
+  - fix the challenge creation, also why couldnt the challenge be hardcoded / always the same?
 ---
 
 ## Open

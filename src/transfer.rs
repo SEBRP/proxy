@@ -259,7 +259,20 @@ impl TransferEngine {
             .map(i32::from_le_bytes)
             .unwrap_or(0);
 
+        debug!(
+            "Transfer handshake: payload len={}, payload[0..16]={}, client_challenge=0x{:08X} ({})",
+            cached_connect_payload.len(),
+            hex_prefix(&cached_connect_payload[..cached_connect_payload.len().min(16)], 16),
+            client_challenge as u32,
+            client_challenge,
+        );
+
         let challenge_req = build_challenge_request(client_challenge);
+        debug!(
+            "A2S_GETCHALLENGE raw ({} bytes): {}",
+            challenge_req.len(),
+            hex_prefix(&challenge_req, challenge_req.len())
+        );
         socket
             .send_to(&challenge_req, backend_addr)
             .await
@@ -288,7 +301,7 @@ impl TransferEngine {
                     debug!(
                         "S2C_CHALLENGE raw ({} bytes): {}",
                         data.len(),
-                        hex_prefix(data, data.len().min(32))
+                        hex_prefix(data, data.len())
                     );
                     return Ok::<i32, anyhow::Error>(c);
                 }
@@ -302,15 +315,17 @@ impl TransferEngine {
         .context("Timeout waiting for challenge response from backend")?
         .context("Error receiving challenge response")?;
 
-        debug!("Received challenge {} from {}", challenge, backend_addr);
+        debug!("Received server_challenge=0x{:08X} ({}) from {}", challenge as u32, challenge, backend_addr);
 
         let connect_pkt = build_connect_with_challenge(cached_connect_payload, challenge)
             .context("Cached connect payload too short to contain challenge field")?;
 
+        // Log first 24 bytes to cover the full fixed header
+        // (OOB+type=5, protocol_version=4, auth_protocol=4, server_challenge=4, client_challenge=4, + 3 extra)
         debug!(
             "C2S_CONNECT raw ({} bytes): {}",
             connect_pkt.len(),
-            hex_prefix(&connect_pkt, connect_pkt.len().min(32))
+            hex_prefix(&connect_pkt, connect_pkt.len().min(24))
         );
 
         socket
@@ -345,6 +360,11 @@ impl TransferEngine {
                 match oob_type(data) {
                     Some(OobType::S2cConnection) => return Ok::<(), anyhow::Error>(()),
                     Some(OobType::S2cReject) => {
+                        debug!(
+                            "S2C_REJECT raw ({} bytes): {}",
+                            data.len(),
+                            hex_prefix(data, data.len())
+                        );
                         let reason =
                             rejection_reason(data).unwrap_or_else(|| "unknown".to_string());
                         bail!("Backend rejected connection: {}", reason);

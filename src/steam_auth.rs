@@ -299,7 +299,7 @@ fn steam_auth_thread(
         Ipv4Addr::UNSPECIFIED,
         game_port,
         QUERY_PORT_SHARED,
-        ServerMode::AuthenticationAndSecure,
+        ServerMode::Authentication, // NoAuthentication also works, but Authentication still validates players
         "1.0.0",
     ) {
         Ok(s) => {
@@ -333,6 +333,29 @@ fn steam_auth_thread(
     let initial_hostname = steam_cfg.resolve_hostname(0, max_players);
     server.set_server_name(&initial_hostname);
 
+    let master_connected = Arc::new(AtomicBool::new(false));
+
+    // Register callbacks BEFORE log_on so we don't miss the initial events.
+    // (Callbacks live as long as `server` — i.e. until steam_auth_thread exits.)
+    let mc = master_connected.clone();
+    let _cb_connected = server.register_callback(move |_: SteamServersConnected| {
+        mc.store(true, Ordering::Release);
+        info!("Steam auth: connected to Steam master servers — server is now listed");
+    });
+    let _cb_disconnected = server.register_callback(|e: SteamServersDisconnected| {
+        warn!(
+            "Steam auth: disconnected from Steam master servers (reason: {:?})",
+            e.reason
+        );
+    });
+    let _cb_failure = server.register_callback(|e: SteamServerConnectFailure| {
+        error!(
+            "Steam auth: connection to Steam master servers FAILED \
+             (reason: {:?}, still_retrying: {})",
+            e.reason, e.still_retrying
+        );
+    });
+
     // Log on with GSLT.
     if steam_cfg.gslt.is_empty() {
         info!("Steam auth: logging on anonymously (no GSLT)");
@@ -357,7 +380,8 @@ fn steam_auth_thread(
     // ── Callback pump loop ──────────────────────────────────────────
     let mut hostname_timer = std::time::Instant::now();
     let mut last_player_count: u32 = 0;
-
+    let start_time = std::time::Instant::now();
+    let mut connection_warned = false;
 
     loop {
         if handle.is_stop_requested() {
@@ -386,6 +410,22 @@ fn steam_auth_thread(
             let h = handle.clone();
             let sock = listener.clone();
             rt.block_on(async { h.drain_outgoing(&sock).await });
+        }
+
+        // Warn once if Steam master server connection hasn't been confirmed in 30 s.
+        // If you see this, SteamServersConnected never fired — check GSLT validity.
+        if !connection_warned
+            && !master_connected.load(Ordering::Acquire)
+            && start_time.elapsed() > Duration::from_secs(30)
+        {
+            connection_warned = true;
+            warn!(
+                "Steam auth: SteamServersConnected has not fired after 30 s — \
+                 server may not appear in browser. \
+                 Check GSLT at https://steamcommunity.com/dev/managegameservers \
+                 and ensure UDP port {} is reachable from the internet.",
+                game_port
+            );
         }
 
         // Periodically update the hostname with live player count.

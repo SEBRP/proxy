@@ -113,7 +113,19 @@ pub fn rejection_reason(data: &[u8]) -> Option<String> {
     if oob_type(data) != Some(OobType::S2cReject) || data.len() <= 5 {
         return None;
     }
-    let reason_bytes = &data[5..];
+    // SRCDS prepends a 4-byte server_challenge before the reason string.
+    // Detect this by checking whether the byte at offset 9 looks like the
+    // start of a reason string (ASCII or '#' localisation key) while offset
+    // 5 does not.  If so, skip the 4-byte challenge prefix.
+    let start = if data.len() > 9
+        && data[5] > 0x7F   // non-ASCII → likely part of a LE int32
+        && data[9] == b'#'  // '#' is GMod's localisation prefix
+    {
+        9
+    } else {
+        5
+    };
+    let reason_bytes = &data[start..];
     let end = reason_bytes
         .iter()
         .position(|&b| b == 0)

@@ -246,7 +246,14 @@ impl Proxy {
                     let handled_by_steam = if let Some(ref sa) = steam_auth {
                         let fed = sa.feed_packet(data, src_addr);
                         if fed {
+                            debug!("Steam handled {} from {}", describe_packet(data), src_addr);
                             sa.drain_outgoing(&listener).await;
+                        } else {
+                            debug!(
+                                "Steam did NOT handle {} from {} — forwarding to backend",
+                                describe_packet(data),
+                                src_addr
+                            );
                         }
                         fed
                     } else {
@@ -293,12 +300,25 @@ impl Proxy {
                     continue;
                 }
                 _ => {
-                    debug!(
-                        "Dropping non-handshake packet from unknown source {} (len={}, first_byte=0x{:02X})",
-                        src_addr,
-                        len,
-                        data.first().copied().unwrap_or(0)
-                    );
+                    // Try handing unknown OOB packets to Steam before dropping —
+                    // the master server may use packet types we don't enumerate.
+                    let steam_took_it = if let Some(ref sa) = steam_auth {
+                        let fed = sa.feed_packet(data, src_addr);
+                        if fed {
+                            sa.drain_outgoing(&listener).await;
+                        }
+                        fed
+                    } else {
+                        false
+                    };
+                    if !steam_took_it {
+                        debug!(
+                            "Dropping unknown packet from {} (len={}, first_byte=0x{:02X})",
+                            src_addr,
+                            len,
+                            data.first().copied().unwrap_or(0)
+                        );
+                    }
                     continue;
                 }
             }
