@@ -257,7 +257,7 @@ impl Proxy {
                                 &hostname,
                                 &steam_cfg.map,
                                 &steam_cfg.gamemode,
-                                count + 60,
+                                count,
                                 max_p,
                                 &steam_cfg.version,
                                 port,

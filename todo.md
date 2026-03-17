@@ -53,10 +53,9 @@
 2026-03-17 21:48:14.460 ERROR Transfer 46.165.179.90:64436 → hive-2 failed: Transfer failed: OOB handshake with new backend: Error during connection acceptance: Backend rejected connection: YR#GameUI_ServerRejectBadChallenge
 2026-03-17 21:48:48.332 DEBUG Dropping unknown packet from 46.165.179.90:64436 (len=52, first_byte=0x7B)
 
-
 - show proxy in server list
-  - server was unlisted bc unsecure? / old version?
-  - in work
+  - ranking needs to be optimized
+  - show current player count for network capped at like 80 or so?
 
 ---
 
