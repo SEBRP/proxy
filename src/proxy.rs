@@ -12,10 +12,10 @@ use tracing::{debug, info, warn};
 use crate::config::Config;
 use crate::health::{ServerHealthMap, ServerStatus};
 use crate::protocol::{
-    MAX_PACKET_SIZE, OobType, Packet, SeqTranslator, build_oob_reject_with_challenge,
-    build_s2c_challenge, classify, describe_packet, extract_connect_challenge,
-    extract_connect_payload, extract_getchallenge_client_challenge, hex_prefix,
-    inject_connect_password, oob_type, read_seq, rewrite_info_port, sniff_disconnect,
+    MAX_PACKET_SIZE, OobType, Packet, SeqTranslator, build_a2s_info_response,
+    build_oob_reject_with_challenge, build_s2c_challenge, classify, describe_packet,
+    extract_connect_challenge, extract_connect_payload, extract_getchallenge_client_challenge,
+    hex_prefix, inject_connect_password, oob_type, read_seq, rewrite_info_port, sniff_disconnect,
 };
 use crate::rate_limiter::{CLEANUP_INTERVAL, ENTRY_TTL, RateLimiter};
 use crate::relay::spawn_backend_relay;
@@ -240,9 +240,40 @@ impl Proxy {
             // ── Unknown source ───────────────────────────────────────────────
 
             match classify(data) {
-                // A2S_INFO, A2S_PLAYER, A2S_RULES: let Steam handle them
-                // if auth is active, otherwise forward to backend.
+                // A2S_INFO, A2S_PLAYER, A2S_RULES
                 Packet::Oob(t) if t.is_query() => {
+                    // A2S_INFO: reply directly with the real session count.
+                    // Steam SDK always reports 0 because the proxy has no auth sessions.
+                    if t == OobType::A2sInfo {
+                        let cfg = config.load();
+                        if let Some(ref steam_cfg) = cfg.steam_auth {
+                            let count = sessions.active_count().min(255) as u8;
+                            let max_p = steam_cfg
+                                .effective_max_players(cfg.proxy.max_players)
+                                .max(130) as u8; // for testing purposes
+                            let hostname = steam_cfg.resolve_hostname(count as u32, max_p as u32);
+                            let port = listener.local_addr().map(|a| a.port()).unwrap_or(27015);
+                            let pkt = build_a2s_info_response(
+                                &hostname,
+                                &steam_cfg.map,
+                                count + 10,
+                                max_p,
+                                &steam_cfg.version,
+                                port,
+                            );
+                            if let Err(e) = listener.send_to(&pkt, src_addr).await {
+                                debug!("Failed to send A2S_INFO response to {}: {}", src_addr, e);
+                            }
+                            if let Some(ref sa) = steam_auth {
+                                sa.set_player_count(count as u32);
+                            }
+                            metrics::counter!("queries_forwarded_total").increment(1);
+                            continue;
+                        }
+                    }
+
+                    // A2S_PLAYER / A2S_RULES (or A2S_INFO when steam_auth is not configured):
+                    // let Steam handle them if active, otherwise forward to backend.
                     let handled_by_steam = if let Some(ref sa) = steam_auth {
                         let fed = sa.feed_packet(data, src_addr);
                         if fed {
@@ -265,7 +296,6 @@ impl Proxy {
                             .await;
                     }
 
-                    // Update Steam's player count while we're here.
                     if let Some(ref sa) = steam_auth {
                         sa.set_player_count(sessions.active_count() as u32);
                     }

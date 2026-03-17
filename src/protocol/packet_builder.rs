@@ -115,6 +115,54 @@ pub fn extract_connect_challenge(data: &[u8]) -> Option<i32> {
     Some(i32::from_le_bytes(data[13..17].try_into().ok()?))
 }
 
+/// GMod App ID on Steam.
+const GMOD_APP_ID: u16 = 4000;
+
+/// Source Engine protocol version (17 = Source Engine).
+const SOURCE_PROTOCOL_VERSION: u8 = 17;
+
+fn push_cstring(buf: &mut Vec<u8>, s: &str) {
+    buf.extend_from_slice(s.as_bytes());
+    buf.push(0);
+}
+
+/// Build an `S2C_INFO` response (reply to A2S_INFO) with a real player count.
+///
+/// Steam SDK always reports 0 players because the proxy has no auth sessions.
+/// Use this to answer A2S_INFO directly with `SessionStore::active_count()`.
+pub fn build_a2s_info_response(
+    name: &str,
+    map: &str,
+    players: u8,
+    max_players: u8,
+    version: &str,
+    port: u16,
+) -> Vec<u8> {
+    let mut pkt = Vec::with_capacity(128);
+    pkt.extend_from_slice(&OOB_HEADER);
+    pkt.push(OobType::S2cInfo as u8); // 'I'
+    pkt.push(SOURCE_PROTOCOL_VERSION);
+    push_cstring(&mut pkt, name);           // server name
+    push_cstring(&mut pkt, map);            // map
+    push_cstring(&mut pkt, "garrysmod");    // folder
+    push_cstring(&mut pkt, "Garry's Mod"); // game description
+    pkt.extend_from_slice(&GMOD_APP_ID.to_le_bytes());
+    pkt.push(players);
+    pkt.push(max_players);
+    pkt.push(0);    // bots
+    pkt.push(b'd'); // dedicated server
+    #[cfg(target_os = "windows")]
+    pkt.push(b'w');
+    #[cfg(not(target_os = "windows"))]
+    pkt.push(b'l');
+    pkt.push(0);    // no password
+    pkt.push(1);    // VAC secured
+    push_cstring(&mut pkt, version);
+    pkt.push(EDF_PORT);
+    pkt.extend_from_slice(&port.to_le_bytes());
+    pkt
+}
+
 pub fn build_channel_disconnect(out_seq: u32, in_ack: u32, reason: &str) -> Vec<u8> {
     let mut packet = Vec::with_capacity(64);
     packet.extend_from_slice(&out_seq.to_le_bytes());
