@@ -299,8 +299,8 @@ fn steam_auth_thread(
         Ipv4Addr::UNSPECIFIED,
         game_port,
         QUERY_PORT_SHARED,
-        ServerMode::Authentication, // NoAuthentication also works, but Authentication still validates players
-        "1.0.0",
+        ServerMode::AuthenticationAndSecure, // VAC-secured: required for server to appear with default browser filters
+        &steam_cfg.version,
     ) {
         Ok(s) => {
             info!("Steam Game Server SDK initialized successfully");

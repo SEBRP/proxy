@@ -27,10 +27,37 @@
     21:11:13 WARN  Rejecting connection from 46.165.179.90:55436 — all servers offline
     21:11:13 DEBUG Issued offline challenge -641392039 to 46.165.179.90:55436
   - client shows
-    Server has not updated to the most recent version.
+    "Server has not updated to the most recent version."
   - there was no value defined for the offline message in the config
   - looks like the client didnt accept the server challenge and therefore didnt even try to send the C2S Connect where he would have received the offline message.
   - fix the challenge creation, also why couldnt the challenge be hardcoded / always the same?
+
+- client transfer
+  - in work, check challenge problems
+2026-03-17 21:48:14.282  INFO Transfer 46.165.179.90:64436 → hive-2 (136.243.171.222:27050)
+2026-03-17 21:48:14.282 DEBUG Snapshot: backend_seq=531, client_seq=397
+2026-03-17 21:48:14.309 DEBUG [w1] Dropping packet from 46.165.179.90:64436 during transfer (CHAN(seq=398, ack=529, flags=CHAL, 52 bytes))
+2026-03-17 21:48:14.361 DEBUG [w1] Dropping packet from 46.165.179.90:64436 during transfer (CHAN(seq=400, ack=531, flags=CHOKE|CHAL, 56 bytes))
+2026-03-17 21:48:14.383  INFO Sent signon reset to 46.165.179.90:64436 (seq=532, 3x)
+2026-03-17 21:48:14.383 DEBUG Transfer handshake: payload len=292, payload[0..16]=18 00 00 00 03 00 00 00 C2 8D 65 9A 59 17 52 04, client_challenge=0x04521759 (72488793)
+2026-03-17 21:48:14.383 DEBUG A2S_GETCHALLENGE raw (17 bytes): FF FF FF FF 71 63 6F 6E 6E 65 63 74 00 59 17 52 04
+2026-03-17 21:48:14.384 DEBUG Sent challenge request to 136.243.171.222:27050
+2026-03-17 21:48:14.398 DEBUG S2C_CHALLENGE raw (39 bytes): FF FF FF FF 41 33 49 4F 5A C0 A2 97 AC 63 6F 6E 6E 03 00 00 00 00 00 16 20 79 F3 F5 BF 40 01 01 30 30 30 30 30 30 00
+2026-03-17 21:48:14.398 DEBUG Received server_challenge=0x5A4F4933 (1515145523) from 136.243.171.222:27050
+2026-03-17 21:48:14.398 DEBUG C2S_CONNECT raw (297 bytes): FF FF FF FF 6B 18 00 00 00 03 00 00 00 33 49 4F 5A 59 17 52 04 E7 CD B0
+2026-03-17 21:48:14.398 DEBUG Sent connect packet to 136.243.171.222:27050
+2026-03-17 21:48:14.418 DEBUG [w1] Dropping packet from 46.165.179.90:64436 during transfer (CHAN(seq=401, ack=531, flags=CHAL, 52 bytes))
+2026-03-17 21:48:14.460  INFO Handshake acceptance: received OOB:S2C_REJECT(0x39, 42 bytes) from 136.243.171.222:27050
+2026-03-17 21:48:14.460 DEBUG S2C_REJECT raw (42 bytes): FF FF FF FF 39 59 17 52 04 23 47 61 6D 65 55 49 5F 53 65 72 76 65 72 52 65 6A 65 63 74 42 61 64 43 68 61 6C 6C 65 6E 67 65 00
+2026-03-17 21:48:14.460 ERROR OOB handshake failed: Error during connection acceptance: Backend rejected connection: YR#GameUI_ServerRejectBadChallenge. Disconnecting client.
+2026-03-17 21:48:14.460 ERROR Transfer 46.165.179.90:64436 → hive-2 failed: Transfer failed: OOB handshake with new backend: Error during connection acceptance: Backend rejected connection: YR#GameUI_ServerRejectBadChallenge
+2026-03-17 21:48:48.332 DEBUG Dropping unknown packet from 46.165.179.90:64436 (len=52, first_byte=0x7B)
+
+
+- show proxy in server list
+  - server was unlisted bc unsecure? / old version?
+  - in work
+
 ---
 
 ## Open
