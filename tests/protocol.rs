@@ -117,7 +117,7 @@ fn signon_reset_packet() {
 
 #[test]
 fn challenge_request_format() {
-    let pkt = build_challenge_request();
+    let pkt = build_challenge_request(0);
     assert!(matches!(
         classify(&pkt),
         Packet::Oob(OobType::A2sGetChallenge)
