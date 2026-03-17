@@ -322,7 +322,7 @@ fn steam_auth_thread(
     // Configure server metadata.
     server.set_product("garrysmod");
     server.set_mod_dir("garrysmod");
-    server.set_game_description("Garry's Mod");
+    server.set_game_description("Sandbox");
     server.set_dedicated_server(true);
 
     let max_players = steam_cfg.effective_max_players(cfg.proxy.max_players);
