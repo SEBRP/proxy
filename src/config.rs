@@ -38,6 +38,10 @@ pub struct ProxyConfig {
     /// In Docker this is typically mounted as a volume at `/logs`.
     #[serde(default)]
     pub log_dir: Option<String>,
+    /// Message shown to clients who try to connect when all backends are offline.
+    /// Displayed as a popup dialog in GMod. Defaults to a generic offline message.
+    #[serde(default)]
+    pub offline_message: Option<String>,
 }
 
 fn default_session_timeout() -> u64 {

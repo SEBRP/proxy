@@ -250,7 +250,16 @@ impl TransferEngine {
     ) -> Result<()> {
         let mut buf = [0u8; OOB_BUF_SIZE];
 
-        let challenge_req = build_challenge_request();
+        // The backend validates that the client_challenge in C2S_CONNECT matches
+        // the one in the A2S_GETCHALLENGE that requested the challenge.  Use the
+        // value stored in the cached payload (bytes 12–15) so they agree.
+        let client_challenge = cached_connect_payload
+            .get(12..16)
+            .and_then(|b| b.try_into().ok())
+            .map(i32::from_le_bytes)
+            .unwrap_or(0);
+
+        let challenge_req = build_challenge_request(client_challenge);
         socket
             .send_to(&challenge_req, backend_addr)
             .await
