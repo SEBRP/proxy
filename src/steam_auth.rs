@@ -13,17 +13,19 @@
 
 use std::cell::RefCell;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use steamworks::{Server, ServerMode, SteamServerConnectFailure, SteamServersConnected, SteamServersDisconnected, QUERY_PORT_SHARED};
+use steamworks::{
+    QUERY_PORT_SHARED, Server, ServerMode, SteamServerConnectFailure, SteamServersConnected,
+    SteamServersDisconnected,
+};
 use tokio::net::UdpSocket;
 use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
-use crate::session::SessionStore;
 
 /// How often we pump Steam callbacks and update the hostname.
 const CALLBACK_INTERVAL: Duration = Duration::from_millis(100);
@@ -33,15 +35,29 @@ const HOSTNAME_UPDATE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Status of the Steam auth subsystem, displayed in the TUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum SteamAuthStatus {
     /// Not started yet.
-    Stopped,
+    Stopped = 0,
     /// Initializing / logging on.
-    Starting,
+    Starting = 1,
     /// Logged on and advertising.
-    Online,
+    Online = 2,
     /// Failed to initialize or lost connection.
-    Error,
+    Error = 3,
+}
+
+impl TryFrom<u8> for SteamAuthStatus {
+    type Error = u8;
+    fn try_from(b: u8) -> Result<Self, u8> {
+        match b {
+            0 => Ok(Self::Stopped),
+            1 => Ok(Self::Starting),
+            2 => Ok(Self::Online),
+            3 => Ok(Self::Error),
+            other => Err(other),
+        }
+    }
 }
 
 impl std::fmt::Display for SteamAuthStatus {
@@ -85,22 +101,12 @@ struct SteamAuthInner {
 
 impl SteamAuthHandle {
     pub fn status(&self) -> SteamAuthStatus {
-        match self.inner.status.load(Ordering::Relaxed) {
-            1 => SteamAuthStatus::Starting,
-            2 => SteamAuthStatus::Online,
-            3 => SteamAuthStatus::Error,
-            _ => SteamAuthStatus::Stopped,
-        }
+        SteamAuthStatus::try_from(self.inner.status.load(Ordering::Relaxed))
+            .unwrap_or(SteamAuthStatus::Stopped)
     }
 
     fn set_status(&self, s: SteamAuthStatus) {
-        let v = match s {
-            SteamAuthStatus::Stopped => 0,
-            SteamAuthStatus::Starting => 1,
-            SteamAuthStatus::Online => 2,
-            SteamAuthStatus::Error => 3,
-        };
-        self.inner.status.store(v, Ordering::Relaxed);
+        self.inner.status.store(s as u8, Ordering::Relaxed);
     }
 
     /// Server Steam ID assigned by Steam after logon. Returns 0 until
@@ -154,7 +160,10 @@ impl SteamAuthHandle {
             let dest = SocketAddr::V4(addr);
             debug!("Steam auth: outgoing {} bytes → {}", data.len(), dest);
             if let Err(e) = socket.send_to(&data, dest).await {
-                debug!("Steam auth: failed to send outgoing packet to {}: {}", dest, e);
+                debug!(
+                    "Steam auth: failed to send outgoing packet to {}: {}",
+                    dest, e
+                );
             }
         }
     }
@@ -177,7 +186,6 @@ impl SteamAuthHandle {
 /// Returns `None` if `[steam_auth]` is not configured.
 pub fn spawn_steam_auth(
     config: Arc<ArcSwap<Config>>,
-    _sessions: SessionStore,
     listener: Arc<UdpSocket>,
 ) -> Option<SteamAuthHandle> {
     let cfg = config.load();
@@ -204,10 +212,10 @@ pub fn spawn_steam_auth(
     // Self-query test: 15 s after startup, send A2S_INFO to our own port and
     // verify that Steam responds.  Logged at INFO/WARN so it's visible without
     // DEBUG mode.  Helps diagnose server-browser visibility issues.
-    let bind_addr = config.load().proxy.bind.clone();
+    let bind_addr = config.load().proxy.bind;
     rt.spawn(async move {
         tokio::time::sleep(Duration::from_secs(15)).await;
-        self_query_test(&bind_addr).await;
+        self_query_test(bind_addr).await;
     });
 
     // The Steamworks SDK callback pump must run on a dedicated OS thread
@@ -268,12 +276,7 @@ fn steam_auth_thread(
         }
     };
 
-    let game_port = cfg
-        .proxy
-        .bind
-        .parse::<SocketAddr>()
-        .map(|a| a.port())
-        .unwrap_or(27015);
+    let game_port = cfg.proxy.bind.port();
 
     // Log environment details to help diagnose init failures.
     let cwd = std::env::current_dir()
@@ -374,8 +377,10 @@ fn steam_auth_thread(
     }
 
     handle.set_status(SteamAuthStatus::Online);
-    info!("Steam Game Server registered — hostname: \"{}\"", initial_hostname);
-    metrics::counter!("steam_auth_starts_total").increment(1);
+    info!(
+        "Steam Game Server registered — hostname: \"{}\"",
+        initial_hostname
+    );
 
     // ── Callback pump loop ──────────────────────────────────────────
     let mut hostname_timer = std::time::Instant::now();
@@ -473,16 +478,8 @@ fn steam_auth_thread(
 /// Send an A2S_INFO query to our own listener port and check that we get a
 /// response.  Runs once, 15 s after Steam auth starts.  Helps confirm that
 /// the server is responding to queries (required for server-browser listing).
-async fn self_query_test(bind_addr: &str) {
+async fn self_query_test(target: SocketAddr) {
     use tokio::net::UdpSocket as TUdpSocket;
-
-    let target: SocketAddr = match bind_addr.parse() {
-        Ok(a) => a,
-        Err(_) => {
-            warn!("Self-query: cannot parse bind address '{}' — skipping", bind_addr);
-            return;
-        }
-    };
 
     let sock = match TUdpSocket::bind("0.0.0.0:0").await {
         Ok(s) => s,

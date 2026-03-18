@@ -17,10 +17,10 @@ pub struct Config {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProxyConfig {
-    pub bind: String,
+    pub bind: SocketAddr,
     pub max_players: u32,
-    /// Matches Source Engine's `sv_timeout` default (60s). Sessions
-    /// mid-transfer are exempt (client isn't sending packets during loading).
+    /// Matches Source Engine's `sv_timeout` default (60s). Mid-transfer
+    /// sessions are exempt since the client can't send packets during loading.
     #[serde(default = "default_session_timeout")]
     pub session_timeout: u64,
     #[serde(default = "default_relay_workers")]
@@ -33,7 +33,7 @@ pub struct ProxyConfig {
     pub rate_limit_per_ip: u32,
     /// HTTP port for Prometheus /metrics endpoint. Disabled when omitted.
     #[serde(default)]
-    pub metrics_bind: Option<String>,
+    pub metrics_bind: Option<SocketAddr>,
     /// Directory for daily log files (`YYYY/MM/DD.log`). Disabled when omitted.
     /// In Docker this is typically mounted as a volume at `/logs`.
     #[serde(default)]
@@ -139,16 +139,12 @@ pub struct ServerConfig {
     pub default: bool,
     pub max_players: u32,
 
-    /// Optional server password.  When set the proxy **replaces** the
-    /// password field inside every `C2S_CONNECT` packet destined for this
-    /// backend — both on the initial connection and on transfers.  This
-    /// lets you password-protect backends from direct joins while keeping
-    /// the proxy seamless for players.
+    /// Lets you password-protect backends from direct joins while
+    /// keeping the proxy seamless for players.
     #[serde(default)]
     pub password: Option<String>,
 
-    /// Pre-parsed SocketAddr (populated during validation, avoids
-    /// repeated `.parse()` on the hot path).
+    /// Avoids repeated `.parse()` on the hot path.
     #[serde(skip)]
     pub addr: Option<SocketAddr>,
 }
@@ -214,6 +210,11 @@ impl Config {
         Ok(())
     }
 
+    /// Returns the server marked `default = true`.
+    ///
+    /// # Panics
+    /// Panics if no server has `default = true`.  This is guaranteed after
+    /// [`validate()`](Self::validate) succeeds.
     pub fn default_server(&self) -> &ServerConfig {
         self.servers.iter().find(|s| s.default).unwrap()
     }
@@ -233,6 +234,12 @@ impl Config {
 }
 
 impl ServerConfig {
+    /// Returns the resolved socket address.
+    ///
+    /// # Panics
+    /// Panics if addresses have not been resolved yet.  Always use
+    /// [`Config::load()`] or [`Config::parse()`] which call
+    /// `resolve_addresses()` before returning.
     #[inline]
     pub fn socket_addr(&self) -> SocketAddr {
         self.addr

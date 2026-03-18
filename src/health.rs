@@ -11,17 +11,11 @@ use crate::config::Config;
 use crate::protocol::{OOB_HEADER, OobType, build_channel_disconnect};
 use crate::session::SessionStore;
 
-/// Health status of a backend server, updated by the health checker
-/// and read by the TUI for display tags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerStatus {
-    /// Never probed yet (initial state before first health check cycle).
     Unknown,
-    /// Last probe succeeded.
     Online,
-    /// Probe failed but still retrying (below failure threshold).
     Reconnecting,
-    /// Failed `health_check_failures` consecutive probes; clients disconnected.
     Offline,
 }
 
@@ -36,7 +30,7 @@ impl std::fmt::Display for ServerStatus {
     }
 }
 
-/// Shared map of server name → current health status.
+/// Shared across proxy, TUI, and transfer engine.
 pub type ServerHealthMap = Arc<DashMap<String, ServerStatus>>;
 
 pub fn spawn_health_checker(
@@ -62,9 +56,13 @@ pub fn spawn_health_checker(
             let interval = Duration::from_secs(cfg.proxy.health_check_interval.max(1));
             let max_failures = cfg.proxy.health_check_failures.max(1);
 
+            // Prune entries for servers removed during a config hot-reload.
+            health_map.retain(|name, _| cfg.servers.iter().any(|s| s.name == *name));
+            failure_counts.retain(|name, _| cfg.servers.iter().any(|s| s.name == *name));
+
             tokio::time::sleep(interval).await;
 
-            let mut retrying_count: usize = 0;
+            let mut still_offline_count: usize = 0;
 
             for server in &cfg.servers {
                 let addr = server.socket_addr();
@@ -90,7 +88,6 @@ pub fn spawn_health_checker(
                     metrics::counter!("health_checks_total", "server" => server.name.clone(), "result" => "fail").increment(1);
 
                     if *count >= max_failures {
-                        // Threshold reached — transition to Offline, disconnect clients
                         if prev != ServerStatus::Offline {
                             health_map.insert(server.name.clone(), ServerStatus::Offline);
                             failure_counts.remove(&server.name);
@@ -112,11 +109,9 @@ pub fn spawn_health_checker(
                                 .await;
                             }
                         } else {
-                            // Already Offline — keep retrying silently
-                            retrying_count += 1;
+                            still_offline_count += 1;
                         }
                     } else if prev == ServerStatus::Online || prev == ServerStatus::Unknown {
-                        // First failure(s) — mark as Reconnecting
                         health_map.insert(server.name.clone(), ServerStatus::Reconnecting);
                         tracing::info!(
                             "Backend '{}' ({}) heartbeat failed ({}/{})",
@@ -137,15 +132,15 @@ pub fn spawn_health_checker(
                 }
             }
 
-            if retrying_count > 0 {
-                tracing::debug!("Retrying {} offline server(s)", retrying_count);
+            if still_offline_count > 0 {
+                tracing::debug!("{} server(s) still offline", still_offline_count);
             }
         }
     })
 }
 
+/// A2S_INFO probe — any response means the server is alive.
 async fn probe_backend(sock: &UdpSocket, addr: SocketAddr) -> bool {
-    // A2S_INFO query
     let query = {
         let mut q = Vec::from(OOB_HEADER);
         q.push(OobType::A2sInfo as u8);
@@ -174,6 +169,15 @@ async fn disconnect_backend_clients(
     let reason = format!("Server '{}' stopped responding", backend_name);
 
     for client_addr in &clients {
+        // Don't kill sessions mid-transfer — the transfer engine is
+        // moving them to a different backend anyway.
+        if sessions.is_transferring(client_addr) {
+            tracing::debug!(
+                "Skipping mid-transfer session {} during backend disconnect",
+                client_addr
+            );
+            continue;
+        }
         if let Some(session) = sessions.get_session(client_addr) {
             let out_seq = session
                 .last_backend_seq

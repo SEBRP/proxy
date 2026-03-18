@@ -22,10 +22,9 @@ use crate::relay::spawn_backend_relay;
 use crate::session::{Session, SessionStore};
 use crate::steam_auth::SteamAuthHandle;
 
-/// How long a pending offline challenge is valid before being discarded.
+/// Prevents trivially spoofed C2S_CONNECT from triggering the reject popup.
 const OFFLINE_CHALLENGE_TTL: Duration = Duration::from_secs(30);
 
-/// IP → (server_challenge, issued_at) for clients hitting an offline server.
 type PendingChallenges = Arc<DashMap<IpAddr, (i32, Instant)>>;
 
 pub struct Proxy {
@@ -39,15 +38,24 @@ pub struct Proxy {
     pending_challenges: PendingChallenges,
 }
 
+impl std::fmt::Debug for Proxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Proxy")
+            .field("listener", &self.listener.local_addr())
+            .field("sessions", &self.sessions.active_count())
+            .field("steam_auth", &self.steam_auth.is_some())
+            .finish()
+    }
+}
+
 impl Proxy {
     pub async fn new(
         config: Arc<ArcSwap<Config>>,
         sessions: SessionStore,
         health_map: ServerHealthMap,
-        steam_auth: Option<SteamAuthHandle>,
     ) -> Result<Self> {
         let cfg = config.load();
-        let bind_addr: SocketAddr = cfg.proxy.bind.parse()?;
+        let bind_addr = cfg.proxy.bind;
         let listener = UdpSocket::bind(bind_addr).await?;
         let query_socket = UdpSocket::bind("0.0.0.0:0").await?;
         let rate_limiter = Arc::new(RateLimiter::new(cfg.proxy.rate_limit_per_ip));
@@ -63,7 +71,7 @@ impl Proxy {
             query_socket: Arc::new(query_socket),
             rate_limiter,
             health_map,
-            steam_auth,
+            steam_auth: None,
             pending_challenges: Arc::new(DashMap::new()),
         })
     }
@@ -91,7 +99,6 @@ impl Proxy {
             }
         });
 
-        // Periodic cleanup of stale offline challenges.
         let pc = self.pending_challenges.clone();
         join_set.spawn(async move {
             loop {
@@ -110,9 +117,18 @@ impl Proxy {
             let steam_auth = self.steam_auth.clone();
             let pending_challenges = self.pending_challenges.clone();
             join_set.spawn(async move {
-                if let Err(e) =
-                    Self::relay_worker(id, listener, sessions, config, query_socket, rate_limiter, health_map, steam_auth, pending_challenges)
-                        .await
+                if let Err(e) = Self::relay_worker(
+                    id,
+                    listener,
+                    sessions,
+                    config,
+                    query_socket,
+                    rate_limiter,
+                    health_map,
+                    steam_auth,
+                    pending_challenges,
+                )
+                .await
                 {
                     tracing::error!("Relay worker {} exited with error: {}", id, e);
                 }
@@ -145,6 +161,25 @@ impl Proxy {
             // ── Known client ───────────────────────────────────────────────────
             if sessions.contains(&src_addr) {
                 if sessions.is_transferring(&src_addr) {
+                    // Still honour disconnects during transfer — the client
+                    // may quit or time out while loading.  Removing the
+                    // session makes execute_transfer() fail at the
+                    // "Session disappeared" check so it won't complete into
+                    // the void.
+                    if sniff_disconnect(data) {
+                        info!("Client {} disconnected during transfer", src_addr,);
+                        // Forward to whichever backend the session currently
+                        // points at (old backend — new one isn't wired yet).
+                        if let Some(backend_socket) = sessions.get_backend_socket(&src_addr) {
+                            if let Some(backend_addr) = sessions.get_backend_addr(&src_addr) {
+                                let _ = backend_socket.send_to(data, backend_addr).await;
+                            }
+                        }
+                        sessions.remove(&src_addr);
+                        metrics::counter!("disconnects_total", "reason" => "client_mid_transfer")
+                            .increment(1);
+                        continue;
+                    }
                     debug!(
                         "[w{}] Dropping packet from {} during transfer ({})",
                         id,
@@ -161,6 +196,13 @@ impl Proxy {
                         describe_packet(data),
                         hex_prefix(data, 16),
                     );
+                    // Forward the disconnect to the backend so it frees the
+                    // player slot immediately instead of waiting for sv_timeout.
+                    if let Some(backend_socket) = sessions.get_backend_socket(&src_addr) {
+                        if let Some(backend_addr) = sessions.get_backend_addr(&src_addr) {
+                            let _ = backend_socket.send_to(data, backend_addr).await;
+                        }
+                    }
                     sessions.remove(&src_addr);
                     metrics::counter!("disconnects_total", "reason" => "client").increment(1);
                     continue;
@@ -242,15 +284,15 @@ impl Proxy {
             match classify(data) {
                 // A2S_INFO, A2S_PLAYER, A2S_RULES
                 Packet::Oob(t) if t.is_query() => {
-                    // A2S_INFO: reply directly with the real session count.
-                    // Steam SDK always reports 0 because the proxy has no auth sessions.
+                    // Steam SDK always reports 0 players (proxy has no
+                    // auth sessions), so we answer A2S_INFO ourselves.
                     if t == OobType::A2sInfo {
                         let cfg = config.load();
                         if let Some(ref steam_cfg) = cfg.steam_auth {
                             let count = sessions.active_count().min(255) as u8;
                             let max_p = steam_cfg
                                 .effective_max_players(cfg.proxy.max_players)
-                                .min(128) as u8; // for testing purposes
+                                .min(128) as u8; // gmod is capped at 128 in the SDK‚
                             let hostname = steam_cfg.resolve_hostname(count as u32, max_p as u32);
                             let port = listener.local_addr().map(|a| a.port()).unwrap_or(27015);
                             let pkt = build_a2s_info_response(
@@ -268,13 +310,14 @@ impl Proxy {
                             if let Some(ref sa) = steam_auth {
                                 sa.set_player_count(count as u32);
                             }
-                            metrics::counter!("queries_forwarded_total").increment(1);
+                            metrics::counter!("queries_handled_total", "handler" => "proxy")
+                                .increment(1);
                             continue;
                         }
                     }
 
-                    // A2S_PLAYER / A2S_RULES (or A2S_INFO when steam_auth is not configured):
-                    // let Steam handle them if active, otherwise forward to backend.
+                    // A2S_PLAYER / A2S_RULES (or A2S_INFO without steam_auth):
+                    // let Steam handle them if active, else forward to backend.
                     let handled_by_steam = if let Some(ref sa) = steam_auth {
                         let fed = sa.feed_packet(data, src_addr);
                         if fed {
@@ -293,20 +336,32 @@ impl Proxy {
                     };
 
                     if !handled_by_steam {
-                        Self::handle_stateless_query(&listener, &config, &query_socket, data, src_addr)
-                            .await;
+                        Self::handle_stateless_query(
+                            &listener,
+                            &config,
+                            &query_socket,
+                            data,
+                            src_addr,
+                        )
+                        .await;
+                        metrics::counter!("queries_handled_total", "handler" => "backend")
+                            .increment(1);
+                    } else {
+                        metrics::counter!("queries_handled_total", "handler" => "steam")
+                            .increment(1);
                     }
 
                     if let Some(ref sa) = steam_auth {
                         sa.set_player_count(sessions.active_count() as u32);
                     }
 
-                    metrics::counter!("queries_forwarded_total").increment(1);
                     continue;
                 }
                 // Only create a session for A2S_GETCHALLENGE (real handshake start).
                 Packet::Oob(OobType::A2sGetChallenge) => {}
-                // Client responded to our offline challenge — send the reject popup.
+                // Offline-rejection two-step: the client echoes our challenge in
+                // C2S_CONNECT, allowing us to send a reject popup with the matching
+                // challenge value (otherwise GMod silently drops it).
                 Packet::Oob(OobType::C2sConnect) => {
                     if let Some(entry) = pending_challenges.get(&src_addr.ip()) {
                         let (server_challenge, issued_at) = *entry;
@@ -316,12 +371,15 @@ impl Proxy {
                                 if echoed == server_challenge {
                                     pending_challenges.remove(&src_addr.ip());
                                     let cfg = config.load();
-                                    let msg = cfg.proxy.offline_message.as_deref()
-                                        .unwrap_or("The server is currently offline. Please try again later.");
-                                    let reject = build_oob_reject_with_challenge(server_challenge, msg);
+                                    let msg = cfg.proxy.offline_message.as_deref().unwrap_or(
+                                        "The server is currently offline. Please try again later.",
+                                    );
+                                    let reject =
+                                        build_oob_reject_with_challenge(server_challenge, msg);
                                     let _ = listener.send_to(&reject, src_addr).await;
                                     info!("Sent offline reject popup to {}", src_addr);
-                                    metrics::counter!("connections_rejected_offline_total").increment(1);
+                                    metrics::counter!("connections_rejected_offline_total")
+                                        .increment(1);
                                 }
                             }
                         } else {
@@ -331,8 +389,8 @@ impl Proxy {
                     continue;
                 }
                 _ => {
-                    // Try handing unknown OOB packets to Steam before dropping —
-                    // the master server may use packet types we don't enumerate.
+                    // Steam master server uses OOB types we don't enumerate;
+                    // let the SDK handle them before dropping.
                     let steam_took_it = if let Some(ref sa) = steam_auth {
                         let fed = sa.feed_packet(data, src_addr);
                         if fed {
@@ -363,7 +421,7 @@ impl Proxy {
             // ── New client connection ──────────────────────────────────
             let cfg = config.load();
 
-            // Pick a healthy backend: prefer the default, fall back to any online server.
+            // Prefer the default backend; fall back to any online server.
             let target_server = {
                 let default = cfg.default_server();
                 let status = health_map
@@ -373,29 +431,28 @@ impl Proxy {
 
                 if status == ServerStatus::Offline {
                     // Default is offline — find any online alternative.
-                    cfg.servers
-                        .iter()
-                        .find(|s| {
-                            health_map
-                                .get(&s.name)
-                                .map(|v| *v == ServerStatus::Online)
-                                .unwrap_or(false)
-                        })
+                    cfg.servers.iter().find(|s| {
+                        health_map
+                            .get(&s.name)
+                            .map(|v| *v == ServerStatus::Online)
+                            .unwrap_or(false)
+                    })
                 } else {
                     Some(default)
                 }
             };
 
             let Some(target_server) = target_server else {
-                warn!("Rejecting connection from {} — all servers offline", src_addr);
-                // Issue a challenge so we can reject with a popup on C2S_CONNECT.
-                // Sending S2C_REJECT directly at A2S_GETCHALLENGE time is ignored
-                // by the client ("didn't match my challenge") because m_nChallengeNr
-                // is not set yet. The two-step flow (challenge → reject) shows the
-                // proper "server is offline" dialog.
+                warn!(
+                    "Rejecting connection from {} — all servers offline",
+                    src_addr
+                );
+                // S2C_REJECT at A2S_GETCHALLENGE time is ignored because the
+                // client hasn't stored m_nChallengeNr yet.  Issue a challenge
+                // first, then reject on the subsequent C2S_CONNECT.
+                // Src: engine/cl_main.cpp CClientState::ConnectionCrashed
                 let client_challenge = extract_getchallenge_client_challenge(data).unwrap_or(0);
-                // Cheap non-cryptographic challenge — just needs to be unpredictable enough
-                // to prevent spoofed C2S_CONNECT packets from triggering the reject popup.
+                // Non-crypto randomness is fine — just prevents blind C2S_CONNECT spoofs.
                 let nanos = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
@@ -405,9 +462,13 @@ impl Proxy {
                     ^ client_challenge.wrapping_mul(0x5851F42D_u32 as i32);
                 pending_challenges.insert(src_addr.ip(), (server_challenge, Instant::now()));
                 let server_steam_id = steam_auth.as_ref().map_or(0u64, |sa| sa.steam_id());
-                let challenge_pkt = build_s2c_challenge(server_challenge, client_challenge, server_steam_id);
+                let challenge_pkt =
+                    build_s2c_challenge(server_challenge, client_challenge, server_steam_id);
                 let _ = listener.send_to(&challenge_pkt, src_addr).await;
-                debug!("Issued offline challenge {} to {}", server_challenge, src_addr);
+                debug!(
+                    "Issued offline challenge {} to {}",
+                    server_challenge, src_addr
+                );
                 continue;
             };
 
@@ -453,9 +514,6 @@ impl Proxy {
                 );
                 metrics::counter!("sessions_created_total", "server" => backend_name.clone())
                     .increment(1);
-                metrics::gauge!("sessions_active").set(sessions.active_count() as f64);
-                metrics::gauge!("sessions_active_per_server", "server" => backend_name.clone())
-                    .set(sessions.sessions_for_backend(backend_addr).len() as f64);
             }
 
             // Forward the A2S_GETCHALLENGE to the backend

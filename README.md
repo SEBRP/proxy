@@ -2,7 +2,7 @@
 
 A transparent UDP proxy for the Source Engine (Garry's Mod) that aims to enable seamless player transfers between backend SRCDS instances. The intended player experience is a map-change loading screen instead of a full disconnect and reconnect.
 
-> **Status:** Proxy relay, session management, and the OOB handshake with new backends are implemented and working. Tested against a live Steam-authenticated GMod server — auth ticket replay worked on first try. A full end-to-end transfer (client loading into the new backend) has not been completed yet. Client-side behavior described below is based on Source Engine internals and may differ in practice.
+> **Status:** Proxy relay, session management, Steam server browser registration, and health checking are implemented and validated in production. The proxy shows up in the Steam server browser via direct Steamworks SDK integration. Player transfers (signon reset, OOB handshake, sequence translation) are implemented but **not yet tested end-to-end** — client-side behavior during a proxy-initiated transfer has not been observed. Auth ticket reuse across backends has **not been tested**.
 
 ---
 
@@ -18,12 +18,29 @@ A transparent UDP proxy for the Source Engine (Garry's Mod) that aims to enable 
 - [Configuration](#configuration)
 - [Deployment](#deployment)
 - [Building](#building)
+- [Metrics](#metrics)
 
 ---
 
 ## Overview
 
-sv-proxy sits between Garry's Mod clients and multiple SRCDS backend servers. Clients connect to the proxy's address and are transparently routed to a default backend. When a transfer is triggered, the proxy swaps the underlying backend connection while keeping the client's UDP session alive. The expectation is that the client treats this as a normal map change (loading screen, no disconnect), but this has not been verified end-to-end yet.
+sv-proxy sits between Garry's Mod clients and multiple SRCDS backend servers. Clients connect to the proxy's address and are transparently routed to a default backend. When a transfer is triggered, the proxy swaps the underlying backend connection while keeping the client's UDP session alive.
+
+### What's Validated
+
+- Transparent UDP relay — clients connect through the proxy and play normally
+- Steam server browser registration via Steamworks SDK (proxy appears as a server, no SRCDS `+hostport` needed)
+- A2S query handling (`A2S_INFO` answered directly by the proxy with live player counts)
+- Steam authentication on initial connection (auth ticket forwarded to backend, `BeginAuthSession()` succeeds)
+- Health checking, session management, rate limiting, graceful shutdown, config hot-reload
+- Offline rejection flow (S2C_CHALLENGE with S2C_MAGICVERSION → C2S_CONNECT → reject popup)
+- Password injection on initial connections
+
+### What's Not Yet Tested
+
+- **End-to-end player transfer** — the proxy-side transfer logic (signon reset, OOB handshake, sequence translation) is implemented, but no player has been transferred between backends yet
+- **Auth ticket reuse** — whether Steam accepts replaying the same ticket to a second backend is unknown
+- **Password injection during transfers** — implemented, but untested in production
 
 ```mermaid
 graph LR
@@ -162,7 +179,7 @@ sequenceDiagram
 
 ### Key Details
 
-- **Auth ticket reuse** -- The client's original Steam auth ticket (cached from the initial `C2S_CONNECT`) is replayed to the new backend during the OOB handshake. This has not been tested yet --- only the initial connection through the proxy (client to default backend) has been verified to work without auth issues. Whether Steam accepts the same ticket being replayed to a second backend is unknown. If Steam rejects it (e.g. duplicate ticket detection), the transfer handshake would fail.
+- **Auth ticket reuse** -- The client's original Steam auth ticket (cached from the initial `C2S_CONNECT`) is replayed to the new backend during the OOB handshake. **Not yet tested.** Initial connection auth works (client → proxy → backend), but whether Steam accepts the same ticket being replayed to a second backend is unknown. If Steam rejects it (e.g. duplicate ticket detection), the transfer handshake would fail.
 - **Signon reset redundancy** -- The reset packet is sent 3 times with 50 ms spacing to tolerate UDP loss.
 - **Sequence translation** -- Only the first 8 bytes of channel packets are modified (two `u32` additions/subtractions). The rest of the payload, including all bit-packed game messages, passes through unmodified.
 - **Failure handling** -- If the OOB handshake with the new backend fails, the client is cleanly disconnected with an error message (the old relay is already aborted at that point, so rollback is not possible).
@@ -203,16 +220,18 @@ Actual transfer times have not been measured yet.
 ## Features
 
 - **Transparent relay** -- Zero payload inspection during normal gameplay. Adds one userspace hop of latency per direction (two extra syscalls per packet).
-- **Seamless transfers** (not yet verified end-to-end) -- Intended to show players a loading screen instead of a disconnect. Triggered from the TUI or programmatically.
-- **A2S query forwarding** -- Server browser queries (`A2S_INFO`, `A2S_PLAYER`, `A2S_RULES`) are forwarded to the default backend with port rewriting so the proxy's address appears in responses.
-- **Rate limiting** -- Per-IP rate limit on new connection handshakes to mitigate connection floods.
-- **Health checking** -- Periodic A2S probes per backend. Clients are disconnected with a reason message when their backend goes down.
-- **Session reaping** -- Idle sessions are cleaned up after a configurable timeout (default: 60 s). Sessions mid-transfer are exempt.
+- **Steam server browser** -- The proxy registers itself with Steam's master servers via the Steamworks SDK (GameSocketShare mode). Hostname, map, gamemode, max_players, and live player count are controlled by `[steam_auth]` in config. No SRCDS `+hostport` trick needed.
+- **Seamless transfers** *(not yet verified end-to-end)* -- Intended to show players a loading screen instead of a disconnect. Triggered from the TUI or programmatically.
+- **A2S query handling** -- `A2S_INFO` is answered directly by the proxy with live player counts. `A2S_PLAYER` and `A2S_RULES` are handled by the Steamworks SDK or forwarded to the default backend.
+- **Offline rejection** -- When all backends are down, clients get a configurable disconnect message instead of a silent timeout.
+- **Health checking** -- Periodic A2S_INFO probes per backend with state machine (Unknown → Online / Reconnecting → Offline). Clients are disconnected with a reason message after N consecutive failures.
+- **Password injection** -- Optional per-backend `password` in config. The proxy replaces the client's password field inside `C2S_CONNECT` before forwarding — both on initial connections and transfers.
+- **Rate limiting** -- Per-IP sliding window on new connection handshakes.
+- **Session reaping** -- Idle sessions cleaned up after configurable timeout. Sessions mid-transfer are exempt.
 - **Graceful shutdown** -- SIGTERM/SIGINT disconnects all clients with a reason message before exiting.
-- **Panic isolation** -- Relay tasks are wrapped in `catch_unwind`; a panic in one session tears down only that session, not the process.
-- **Hot config reload** -- Send SIGHUP to reload `config.toml` without restarting (adds/removes backends, changes limits).
-- **Password injection** -- Optional per-backend `password` in config. The proxy replaces the client's password field inside `C2S_CONNECT` before forwarding — both on initial connections and transfers. Lets you password-protect backends from direct joins while keeping the proxy transparent for players.
-- **Prometheus metrics** -- Optional `/metrics` endpoint exposing packets relayed, transfer durations, session counts, health check results, and more. See [METRICS.md](METRICS.md) for the full reference with interpretation guides and example PromQL queries.
+- **Hot config reload** -- SIGHUP reloads `config.toml` without restart (parse errors logged, old config kept).
+- **Panic isolation** -- Relay tasks wrapped in `catch_unwind`; a panic tears down only the affected session.
+- **Prometheus metrics** -- Optional `/metrics` endpoint. See [METRICS.md](METRICS.md) for the full reference.
 - **File logging** -- Optional daily log files (`YYYY/MM/DD.log`) written on a dedicated thread.
 - **TUI dashboard** -- Interactive terminal UI showing servers, connected players, and a scrollable log. Transfers can be initiated by selecting a player and choosing a target backend.
 
@@ -220,20 +239,18 @@ Actual transfer times have not been measured yet.
 
 ## Remaining Risks
 
-Since a full transfer has not been completed yet, the most fundamental risk is that the client does not accept the proxy-injected signon reset at all, or that the signon sequence with the new backend fails to complete. The risks below assume transfers work in principle and describe edge cases that may occur on top of that.
+Transfers have not been tested end-to-end. The most fundamental risk is that the client does not accept the proxy-injected signon reset at all. The risks below assume transfers work in principle.
 
-| Risk | Probability | Severity | Details |
-|---|---|---|---|
-| **Transfer does not work** | Unknown | Critical | The client may not accept a proxy-injected signon reset the same way it accepts a server-initiated `changelevel`. The signon sequence with the new backend may stall or the client may disconnect. This is the primary blocker and must be tested before any other risk matters. |
-| **Client prediction desync** | High | Low | After transfer, the client would briefly extrapolate from stale physics state until the first full snapshot arrives. Expected to manifest as temporary rubber-banding. Should be self-correcting (same behavior as a normal map change). |
-| **Lua state conflict** | High | Medium | The client Lua VM is expected to not be reset across a signon reset --- old hooks, VGUI panels, and net receivers from the previous backend would persist. Backends must clean up client state explicitly in `InitPostEntity` or be designed idempotently. |
-| **Reliable message loss during transfer** | Medium | High | Partially mitigated: signon reset is sent 3x. However, in-flight reliable messages from the old backend (string table updates, Lua net messages) are silently dropped. A drain period before aborting the old relay would help but adds transfer latency. |
-| **Netchannel flow control mismatch** | Medium | Low | The new backend's netchannel starts with loss=0%, choke=0% while the client retains old flow-control state. Should self-correct as the running averages update. |
-| **File transfer interrupted** | Low | Medium | If a client was mid-download via netchannel file transfer (not HTTP), the transfer breaks it. **Mitigation:** use `sv_downloadurl` (FastDL) on all backends. |
-| **Voice chat state corruption** | Medium | Low | Backend B assigns new player indices; the client's voice playback buffers would reference old indices. Expected to cause brief corruption or silence for a few seconds. Should be self-correcting. |
-| **Server configuration differences** | Low | Low | Differing `sv_cheats`, tick rate, or rate settings between backends cause subtle behavioral drift until the client's cached values converge. **Mitigation:** standardize server configurations. |
-| **Added latency** | Certain | Low--Medium | Every packet takes an extra userspace hop (two additional syscalls per direction). On same-host/same-Docker-network deployments the overhead is small relative to a 66-tick frame. |
-| **Client IP masking** | Certain | Medium | Backends see the proxy's IP for all players. Breaks IP bans, GeoIP, and per-IP rate limiting on the backend side. **Status:** planned to be addressed outside this project. |
+| Risk | Severity | Notes |
+|---|---|---|
+| **Transfer does not work** | Critical | Client may not accept a proxy-injected signon reset. Primary blocker — must be tested before any other risk matters. |
+| **Auth ticket reuse rejected** | Critical | Steam may reject the same ticket being replayed to a second backend. Would cause transfer handshake failure. |
+| **Reliable message loss** | High | In-flight reliable messages from the old backend are silently dropped during transfer. Signon reset is sent 3x, but no drain period. |
+| **Lua state conflict** | Medium | Client Lua VM may not reset across signon reset — old hooks/panels persist. Backends must clean up explicitly. |
+| **Client IP masking** | Medium | Backends see the proxy's IP for all players. Breaks IP bans, GeoIP, backend-side rate limiting. |
+| **Added latency** | Low--Medium | One extra userspace hop per direction (two syscalls). Small on same-host/Docker deployments. |
+| **Prediction desync** | Low | Brief rubber-banding after transfer until first full snapshot. Self-correcting. |
+| **Flow control mismatch** | Low | New backend starts with loss=0%, client retains old state. Self-correcting. |
 
 ---
 
@@ -290,20 +307,23 @@ graph TB
 
 ### Server Browser Visibility
 
-The proxy itself does not register with Steam --- modern Source servers (including Garry's Mod) register via the Steamworks SDK's proprietary Steam CM protocol (TLS + protobuf), which is baked into SRCDS and cannot be replicated without linking the SDK. Instead, we leverage SRCDS's `+hostport` launch option to make the default backend advertise the proxy's port.
+The proxy registers itself with Steam's master servers directly via the Steamworks SDK (`steamworks` crate, GameSocketShare mode). No SRCDS instance or `+hostport` workaround is needed — the proxy is the registered server.
 
-**How `+hostport` works:** SRCDS separates its *listen port* (where it actually binds) from its *advertised port* (what it reports to Steam during registration). This feature exists for NAT/firewall setups where the external-facing port differs from the internal one. We use it the same way --- the backend listens on one port, but tells Steam players should connect on the proxy's port.
+Configure the `[steam_auth]` section in `config.toml`:
 
-**Setup:** Launch the `default = true` backend with:
-
+```toml
+[steam_auth]
+gslt = "YOUR_GSLT"                          # from steamcommunity.com/dev/managegameservers (App ID 4000)
+hostname = "My Network [{players}/{max_players}]"  # {players} and {max_players} are replaced live
+map = "gm_construct"
+gamemode = "sandbox"
+version = "2024.10.01"                       # must match current GMod version
 ```
-srcds -port 27016 +hostport 27015 +sv_setsteamaccount YOUR_GSLT
-```
 
-This makes Steam index the server at `public_ip:27015` (the proxy). Only the default backend needs this flag --- other backends are reached via internal transfers, never from the server browser. The proxy handles the rest:
-
-1. **Connection:** Player finds `public_ip:27015` in the browser, connects, hits the proxy, gets routed to `:27016`
-2. **Queries:** `A2S_INFO` arrives at `:27015`, proxy forwards to `:27016`, `rewrite_info_port` patches the response port back to `27015` before sending it to the client
+- The proxy answers `A2S_INFO` directly with live player counts
+- `A2S_PLAYER` and `A2S_RULES` are handled by the Steamworks SDK
+- Hostname placeholders are updated every 5 seconds
+- Backends do **not** need GSLTs or `+hostport` — only the proxy registers with Steam
 
 ### Docker
 
@@ -318,9 +338,9 @@ For a full Docker Compose stack (proxy + multiple GMod servers, addon management
 
 ### Backend Hiding
 
-The Server Backends can be hidden if no direction connection is wanted via Firewall or no Port Forwarding, but it is no problem keeping them open to the public.
+Backends can be hidden from direct connections via firewall rules or by not port-forwarding them. Alternatively, set a `password` on each `[[server]]` in config — the proxy injects the password into every `C2S_CONNECT`, so players connect through the proxy transparently while direct joins are blocked by the backend's `sv_password`.
 
-Perhaps later we can implement password handshake via the proxy so it registers with the password and clients can then join the otherwise password protected servers.
+Keeping backends open to the public also works — there is no requirement to hide them.
 
 ---
 
@@ -334,3 +354,9 @@ cargo build --release
 ```
 
 The binary auto-detects whether a TTY is present. With a TTY it launches the interactive TUI; without one it runs in headless mode and logs to stdout.
+
+---
+
+## Metrics
+
+Optional Prometheus endpoint. Set `metrics_bind` in config to enable. See [METRICS.md](METRICS.md) for the full metric reference and suggested Grafana panels.

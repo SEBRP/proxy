@@ -44,9 +44,8 @@ fn reject_no_default() {
 
 #[test]
 fn hot_reload_swaps_config() {
-    let dir = std::env::temp_dir().join("sv_proxy_test_hot_reload");
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join("config.toml");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
 
     let v1 = r#"
         [proxy]
@@ -70,15 +69,12 @@ fn hot_reload_swaps_config() {
 
     Config::hot_reload(&path, &store).unwrap();
     assert_eq!(store.load().proxy.max_players, 128);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn hot_reload_keeps_old_on_error() {
-    let dir = std::env::temp_dir().join("sv_proxy_test_hot_reload_err");
-    let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join("config.toml");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
 
     let valid = r#"
         [proxy]
@@ -103,6 +99,4 @@ fn hot_reload_keeps_old_on_error() {
         64,
         "Old config must survive bad reload"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

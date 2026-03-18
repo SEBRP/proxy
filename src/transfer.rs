@@ -22,9 +22,9 @@ const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 
 const SIGNON_RESET_COPIES: u32 = 3;
 const SIGNON_RESET_INTERVAL: Duration = Duration::from_millis(50);
-const OOB_BUF_SIZE: usize = 4096;
+const OOB_BUF_SIZE: usize = 2048;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct TransferEngine {
     sessions: SessionStore,
     listener: Arc<UdpSocket>,
@@ -107,11 +107,37 @@ impl TransferEngine {
         );
 
         self.sessions.set_transferring(&client_addr, true);
+
+        // Capture old backend info before aborting the relay — the socket
+        // is still alive at this point but will be replaced later by
+        // complete_transfer().
+        let old_backend_socket = self.sessions.get_backend_socket(&client_addr);
+        let old_backend_addr = self.sessions.get_backend_addr(&client_addr);
+
         self.sessions.abort_relay(&client_addr);
 
-        // Signon reset: triggers client loading screen.
-        // Send multiple copies to tolerate UDP packet loss.
-        // CNetChan deduplicates by sequence number.
+        // Gracefully disconnect from the old backend so it frees the
+        // player slot immediately instead of waiting for sv_timeout (60s).
+        // Without this the old backend keeps sending to a dead socket and
+        // GMod Lua hooks like PlayerDisconnected fire 60s late.
+        if let (Some(old_socket), Some(old_addr)) = (&old_backend_socket, old_backend_addr) {
+            let disconnect_pkt = build_channel_disconnect(
+                last_backend_seq.wrapping_add(1),
+                0,
+                "Player transferred to another server",
+            );
+            if let Err(e) = old_socket.send_to(&disconnect_pkt, old_addr).await {
+                warn!(
+                    "Failed to send disconnect to old backend {}: {}",
+                    old_addr, e
+                );
+            } else {
+                debug!("Sent disconnect to old backend {}", old_addr);
+            }
+        }
+
+        // Send multiple copies to tolerate UDP loss.
+        // CNetChan deduplicates by sequence number so repeats are harmless.
         let reset_seq = last_backend_seq.wrapping_add(1);
         let reset_pkt = build_signon_reset(reset_seq, last_client_seq);
 
@@ -130,8 +156,7 @@ impl TransferEngine {
             client_addr, reset_seq, SIGNON_RESET_COPIES
         );
 
-        // Bind a fresh ephemeral socket for the new backend so there are
-        // no leftover packets from the old connection in the recv buffer.
+        // Fresh socket avoids leftover packets from the old backend.
         let new_socket = Arc::new(
             UdpSocket::bind("0.0.0.0:0")
                 .await
@@ -160,8 +185,8 @@ impl TransferEngine {
                 }
                 Err(e) => {
                     // Can't roll back: the signon reset already moved the
-                    // client to SIGNONSTATE_CONNECTED and the old relay is
-                    // aborted. Disconnect cleanly so the player sees an error.
+                    // client past the point of no return and the old relay
+                    // is aborted.
                     let reason = format!("Transfer failed: {}", e);
                     error!("OOB handshake failed: {:#}. Disconnecting client.", e);
 
@@ -197,19 +222,31 @@ impl TransferEngine {
             );
         }
 
-        // The injected reset used seq = last_backend_seq + 1.
-        // New backend starts from seq 1, so its seq N should appear
-        // as (last_backend_seq + 1 + N) to the client.
+        // The injected reset consumed seq slot (last_backend_seq + 1).
+        // New backend starts from seq 1, so offset = last_backend_seq + 1.
         let new_outgoing_offset = last_backend_seq.wrapping_add(1);
         let new_incoming_offset = new_outgoing_offset;
 
         let new_translator = SeqTranslator::new(new_outgoing_offset, new_incoming_offset);
         debug!("New {}", new_translator);
 
-        let last_backend_seq_atomic = self
-            .sessions
-            .get_last_backend_seq_atomic(&client_addr)
-            .context("Session disappeared during transfer")?;
+        let last_backend_seq_atomic = match self.sessions.get_last_backend_seq_atomic(&client_addr)
+        {
+            Some(a) => a,
+            None => {
+                // Client disconnected while the OOB handshake was in
+                // progress.  The new backend accepted us, so send it a
+                // disconnect to free the slot immediately.
+                warn!(
+                    "Session disappeared during transfer — client likely disconnected mid-handshake"
+                );
+                let disconnect_pkt =
+                    build_channel_disconnect(1, 0, "Client disconnected during transfer");
+                let _ = new_socket.send_to(&disconnect_pkt, new_backend_addr).await;
+                metrics::counter!("transfers_total", "result" => "client_gone", "target" => new_backend_name.clone()).increment(1);
+                bail!("Session disappeared during transfer for {}", client_addr);
+            }
+        };
 
         let relay_task = spawn_backend_relay(
             new_socket.clone(),
@@ -250,9 +287,8 @@ impl TransferEngine {
     ) -> Result<()> {
         let mut buf = [0u8; OOB_BUF_SIZE];
 
-        // The backend validates that the client_challenge in C2S_CONNECT matches
-        // the one in the A2S_GETCHALLENGE that requested the challenge.  Use the
-        // value stored in the cached payload (bytes 12–15) so they agree.
+        // Backend cross-checks client_challenge between A2S_GETCHALLENGE
+        // and C2S_CONNECT; must use the cached value so they agree.
         let client_challenge = cached_connect_payload
             .get(12..16)
             .and_then(|b| b.try_into().ok())
@@ -262,7 +298,10 @@ impl TransferEngine {
         debug!(
             "Transfer handshake: payload len={}, payload[0..16]={}, client_challenge=0x{:08X} ({})",
             cached_connect_payload.len(),
-            hex_prefix(&cached_connect_payload[..cached_connect_payload.len().min(16)], 16),
+            hex_prefix(
+                &cached_connect_payload[..cached_connect_payload.len().min(16)],
+                16
+            ),
             client_challenge as u32,
             client_challenge,
         );
@@ -315,13 +354,14 @@ impl TransferEngine {
         .context("Timeout waiting for challenge response from backend")?
         .context("Error receiving challenge response")?;
 
-        debug!("Received server_challenge=0x{:08X} ({}) from {}", challenge as u32, challenge, backend_addr);
+        debug!(
+            "Received server_challenge=0x{:08X} ({}) from {}",
+            challenge as u32, challenge, backend_addr
+        );
 
         let connect_pkt = build_connect_with_challenge(cached_connect_payload, challenge)
             .context("Cached connect payload too short to contain challenge field")?;
 
-        // Log first 24 bytes to cover the full fixed header
-        // (OOB+type=5, protocol_version=4, auth_protocol=4, server_challenge=4, client_challenge=4, + 3 extra)
         debug!(
             "C2S_CONNECT raw ({} bytes): {}",
             connect_pkt.len(),
