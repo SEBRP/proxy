@@ -3,11 +3,11 @@ use std::fmt;
 use super::packet::{classify, read_ack, read_seq, write_ack, write_seq};
 use super::types::Packet;
 
-/// Translates sequence numbers between client and backend sequence spaces
-/// after a backend transfer.
+/// After a backend transfer, old and new backends have independent seq
+/// spaces.  This translator offsets seq/ack so the client sees a
+/// continuous stream despite the backend switch.
 ///
-/// - backend→client: `seq += outgoing_offset` (bytes 0–3)
-/// - client→backend: `ack -= incoming_offset` (bytes 4–7)
+/// Src: engine/net_chan.cpp CNetChan::ProcessPacket (seq/ack validation)
 #[derive(Debug, Clone, Copy)]
 pub struct SeqTranslator {
     pub outgoing_offset: u32,
@@ -67,19 +67,25 @@ impl fmt::Display for SeqTranslator {
     }
 }
 
-/// Bit-level writer for constructing Source Engine net messages.
-/// Source Engine reads bits LSB-first within each byte.
+/// Source Engine writes bits LSB-first within each byte.
+/// Src: tier1/bitbuf.cpp CBitWrite::WriteUBitLong
 pub struct BitWriter {
     buf: Vec<u8>,
     bit_pos: usize,
 }
 
-impl BitWriter {
-    pub fn new() -> Self {
+impl Default for BitWriter {
+    fn default() -> Self {
         Self {
             buf: Vec::new(),
             bit_pos: 0,
         }
+    }
+}
+
+impl BitWriter {
+    pub fn new() -> Self {
+        Self::default()
     }
 
     pub fn write_bits(&mut self, value: u32, num_bits: u32) {

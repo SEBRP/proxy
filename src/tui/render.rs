@@ -1,7 +1,8 @@
 use std::time::Duration;
 
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers};
+use futures::StreamExt;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
@@ -19,57 +20,80 @@ const TICK_RATE_MS: u64 = 250;
 pub async fn run_tui(mut app: App) -> Result<()> {
     let mut terminal = ratatui::init();
     let tick_rate = Duration::from_millis(TICK_RATE_MS);
+    let mut reader = EventStream::new();
 
     loop {
         app.tick();
         terminal.draw(|f| draw_ui(f, &mut app))?;
 
-        if event::poll(tick_rate)? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind != KeyEventKind::Press {
-                    continue;
-                }
-                // Transfer popup keys
-                if app.transfer_popup.is_some() {
-                    match key.code {
-                        KeyCode::Esc => app.popup_back(),
-                        KeyCode::Up | KeyCode::Char('k') => app.popup_cursor_up(),
-                        KeyCode::Down | KeyCode::Char('j') => app.popup_cursor_down(),
-                        KeyCode::Enter => app.popup_enter(),
-                        _ => {}
-                    }
-                    continue;
-                }
+        // Wait for either a crossterm event or the tick interval, without
+        // blocking the tokio runtime (EventStream is async-compatible).
+        let maybe_event = tokio::select! {
+            event = reader.next() => event,
+            _ = tokio::time::sleep(tick_rate) => None,
+        };
 
+        if let Some(Ok(Event::Key(key))) = maybe_event {
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            // Transfer popup keys
+            if app.transfer_popup.is_some() {
                 match key.code {
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        app.should_quit = true;
-                    }
-
-                    KeyCode::Tab => app.focus_next(),
-                    KeyCode::BackTab => app.focus_prev(),
-                    KeyCode::Up | KeyCode::Char('k') => app.cursor_up(),
-                    KeyCode::Down | KeyCode::Char('j') => app.cursor_down(),
-
-                    // Log level controls
-                    KeyCode::Char('1') => app.log_level = Level::ERROR,
-                    KeyCode::Char('2') => app.log_level = Level::WARN,
-                    KeyCode::Char('3') => app.log_level = Level::INFO,
-                    KeyCode::Char('4') => app.log_level = Level::DEBUG,
-
-                    KeyCode::Enter => match app.focused {
-                        Panel::Servers => app.set_default_server(),
-                        Panel::Players => app.open_transfer_popup(),
-                        Panel::Logs => {}
-                    },
-
-                    // Restart Steam auth server
-                    KeyCode::Char('r') if app.steam_auth.is_some() => {
-                        app.restart_steam_auth();
-                    }
-
+                    KeyCode::Esc => app.popup_back(),
+                    KeyCode::Up | KeyCode::Char('k') => app.popup_cursor_up(),
+                    KeyCode::Down | KeyCode::Char('j') => app.popup_cursor_down(),
+                    KeyCode::Enter => app.popup_enter(),
                     _ => {}
                 }
+                continue;
+            }
+
+            // Kick confirmation popup keys
+            if app.kick_popup.is_some() {
+                match key.code {
+                    KeyCode::Enter => app.confirm_kick(),
+                    KeyCode::Esc => app.close_kick_popup(),
+                    _ => {}
+                }
+                continue;
+            }
+
+            match key.code {
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    app.should_quit = true;
+                }
+
+                KeyCode::Tab => app.focus_next(),
+                KeyCode::BackTab => app.focus_prev(),
+                KeyCode::Up | KeyCode::Char('k') => app.cursor_up(),
+                KeyCode::Down | KeyCode::Char('j') => app.cursor_down(),
+
+                // Log level controls
+                KeyCode::Char('1') => app.log_level = Level::ERROR,
+                KeyCode::Char('2') => app.log_level = Level::WARN,
+                KeyCode::Char('3') => app.log_level = Level::INFO,
+                KeyCode::Char('4') => app.log_level = Level::DEBUG,
+
+                KeyCode::Enter => match app.focused {
+                    Panel::Servers => app.set_default_server(),
+                    Panel::Players => app.open_transfer_popup(),
+                    Panel::Logs => {}
+                },
+
+                // Kick selected player
+                KeyCode::Char('d') | KeyCode::Delete => {
+                    if app.focused == Panel::Players {
+                        app.open_kick_popup();
+                    }
+                }
+
+                // Restart Steam auth server
+                KeyCode::Char('r') if app.steam_auth.is_some() => {
+                    app.restart_steam_auth();
+                }
+
+                _ => {}
             }
         }
 
@@ -101,6 +125,11 @@ fn draw_ui(f: &mut ratatui::Frame, app: &mut App) {
     if app.transfer_popup.is_some() {
         draw_transfer_popup(f, app);
     }
+
+    // Kick confirmation overlay
+    if app.kick_popup.is_some() {
+        draw_kick_popup(f, app);
+    }
 }
 
 fn draw_header(f: &mut ratatui::Frame, area: Rect, app: &App) {
@@ -116,7 +145,10 @@ fn draw_header(f: &mut ratatui::Frame, area: Rect, app: &App) {
         };
         vec![
             Span::styled(
-                format!(" sv-proxy │ Players: {} │ Total sessions: {} │ Steam: ", active, total),
+                format!(
+                    " sv-proxy │ Players: {} │ Total sessions: {} │ Steam: ",
+                    active, total
+                ),
                 Style::default().fg(Color::Cyan),
             ),
             Span::styled(status_text, Style::default().fg(status_color)),
@@ -124,7 +156,10 @@ fn draw_header(f: &mut ratatui::Frame, area: Rect, app: &App) {
         ]
     } else {
         vec![Span::styled(
-            format!(" sv-proxy │ Players: {} │ Total sessions: {} ", active, total),
+            format!(
+                " sv-proxy │ Players: {} │ Total sessions: {} ",
+                active, total
+            ),
             Style::default().fg(Color::Cyan),
         )]
     };
@@ -293,6 +328,14 @@ fn draw_footer(f: &mut ratatui::Frame, area: Rect, app: &App) {
             ]),
         };
         f.render_widget(Paragraph::new(keys), area);
+    } else if app.kick_popup.is_some() {
+        let keys = Line::from(vec![
+            Span::styled(" Enter", Style::default().fg(Color::Yellow)),
+            Span::raw(" confirm kick │ "),
+            Span::styled("Esc", Style::default().fg(Color::Yellow)),
+            Span::raw(" cancel"),
+        ]);
+        f.render_widget(Paragraph::new(keys), area);
     } else {
         let mut extra: Vec<Span> = Vec::new();
         extra.extend(shared_tui::keybind("Tab", "panel"));
@@ -303,6 +346,7 @@ fn draw_footer(f: &mut ratatui::Frame, area: Rect, app: &App) {
             }
             Panel::Players => {
                 extra.extend(shared_tui::keybind("Enter", "transfer"));
+                extra.extend(shared_tui::keybind("d", "kick"));
             }
             Panel::Logs => {}
         }
@@ -473,6 +517,54 @@ fn draw_transfer_confirm(f: &mut ratatui::Frame, area: Rect, popup: &super::app:
     let block = Block::bordered()
         .title(" Confirm Transfer ")
         .border_style(Style::default().fg(Color::Yellow));
+
+    let paragraph = Paragraph::new(lines).block(block);
+    f.render_widget(paragraph, popup_area);
+}
+
+fn draw_kick_popup(f: &mut ratatui::Frame, app: &App) {
+    let popup = match &app.kick_popup {
+        Some(p) => p,
+        None => return,
+    };
+
+    let area = f.area();
+    let popup_width = 50u16.min(area.width.saturating_sub(4));
+    let popup_height = 8u16.min(area.height.saturating_sub(4));
+    let x = area.width.saturating_sub(popup_width) / 2;
+    let y = area.height.saturating_sub(popup_height) / 2;
+    let popup_area = Rect::new(x, y, popup_width, popup_height);
+
+    f.render_widget(Clear, popup_area);
+
+    let lines = vec![
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled("  Kick ", Style::default().fg(Color::White)),
+            Span::styled(
+                &popup.player_display,
+                Style::default().fg(Color::Cyan).bold(),
+            ),
+        ]),
+        Line::from(vec![
+            Span::styled("  on ", Style::default().fg(Color::White)),
+            Span::styled(
+                &popup.current_server,
+                Style::default().fg(Color::Yellow).bold(),
+            ),
+        ]),
+        Line::raw(""),
+        Line::from(vec![
+            Span::styled("  Enter", Style::default().fg(Color::Red).bold()),
+            Span::raw(" confirm  "),
+            Span::styled("Esc", Style::default().fg(Color::Yellow).bold()),
+            Span::raw(" cancel"),
+        ]),
+    ];
+
+    let block = Block::bordered()
+        .title(" Confirm Kick ")
+        .border_style(Style::default().fg(Color::Red));
 
     let paragraph = Paragraph::new(lines).block(block);
     f.render_widget(paragraph, popup_area);

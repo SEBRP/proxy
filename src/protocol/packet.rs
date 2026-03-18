@@ -19,8 +19,7 @@ pub fn classify(data: &[u8]) -> Packet {
     Packet::Unknown
 }
 
-/// Returns the parsed OOB type, or `None` if the packet is not OOB
-/// or the type byte is unrecognised.
+/// `None` if not OOB or type byte is unrecognised.
 #[inline]
 pub fn oob_type(data: &[u8]) -> Option<OobType> {
     match classify(data) {
@@ -63,21 +62,20 @@ pub fn write_ack(data: &mut [u8], ack: u32) {
 
 // ── Packet inspection ───────────────────────────────────────────────
 
-/// Best-effort: only detects disconnect in unreliable channel packets.
 /// Reliable packets have variable-length subchannel headers that shift
-/// the payload offset, so we skip those — the session reaper catches them.
+/// the payload offset, making reliable disconnect sniffing unreliable —
+/// the session reaper handles those instead.
+/// Src: engine/net_chan.cpp CNetChan::ProcessPacketHeader (flag layout)
 #[inline]
 pub fn sniff_disconnect(data: &[u8]) -> bool {
     if classify(data) != Packet::Channel {
         return false;
     }
-    let flags = PacketFlags::from(data[8]);
+    let flags = PacketFlags::from_bits_truncate(data[8]);
     if flags.contains(PacketFlags::RELIABLE) {
         return false;
     }
-    // Optional header fields shift the payload start:
-    //   - CHOKED  (0x10): +1 byte (choked packet count)
-    //   - CHALLENGE (0x20): +4 bytes (challenge number)
+    // CHOKED and CHALLENGE flags prepend extra bytes before the payload.
     let mut payload_start: usize = 9;
     if flags.contains(PacketFlags::CHOKED) {
         payload_start += 1;
@@ -99,7 +97,16 @@ pub fn parse_challenge_response(data: &[u8]) -> Option<i32> {
     if data.len() < 9 || oob_type(data) != Some(OobType::S2cChallenge) {
         return None;
     }
-    Some(i32::from_le_bytes(data[5..9].try_into().ok()?))
+    // SRCDS prepends S2C_MAGICVERSION before the challenge since ~2013.
+    // Without this offset adjustment the proxy reads the magic as the
+    // challenge value, causing GameUI_ServerRejectBadChallenge on connect.
+    // Src: engine/baseserver.cpp CBaseServer::ReplyChallenge
+    let first = i32::from_le_bytes(data[5..9].try_into().ok()?);
+    if first == S2C_MAGICVERSION && data.len() >= 13 {
+        Some(i32::from_le_bytes(data[9..13].try_into().ok()?))
+    } else {
+        Some(first)
+    }
 }
 
 pub fn extract_connect_payload(data: &[u8]) -> Option<Vec<u8>> {
@@ -119,7 +126,8 @@ pub fn rejection_reason(data: &[u8]) -> Option<String> {
     // 5 does not.  If so, skip the 4-byte challenge prefix.
     let start = if data.len() > 9
         && data[5] > 0x7F   // non-ASCII → likely part of a LE int32
-        && data[9] == b'#'  // '#' is GMod's localisation prefix
+        && data[9] == b'#'
+    // '#' is GMod's localisation prefix
     {
         9
     } else {
@@ -144,11 +152,9 @@ fn skip_nul_string(data: &[u8], pos: usize) -> Option<usize> {
         .map(|i| pos + i + 1)
 }
 
-/// S2C_INFO layout after `FF FF FF FF 49`:
-///   protocol(u8), name(str0), map(str0), folder(str0), game(str0),
-///   app_id(u16), players(u8), max(u8), bots(u8),
-///   type(u8), env(u8), vis(u8), vac(u8), version(str0), edf(u8)
-///   if edf & 0x80: port(u16 LE) ← rewritten here
+/// Rewrites the port in an S2C_INFO response so clients connect to the
+/// proxy rather than the backend's real port.
+/// Src: https://developer.valvesoftware.com/wiki/Server_queries#Response_Format
 pub fn rewrite_info_port(data: &mut [u8], new_port: u16) -> bool {
     if data.len() < 6 || oob_type(data) != Some(OobType::S2cInfo) {
         return false;
@@ -159,8 +165,9 @@ pub fn rewrite_info_port(data: &mut [u8], new_port: u16) -> bool {
     if pos >= data.len() {
         return false;
     }
-    pos += 1; // protocol: u8
+    pos += 1; // protocol
 
+    // Skip 4 NUL-terminated strings (name, map, folder, game).
     for _ in 0..4 {
         match skip_nul_string(data, pos) {
             Some(p) => pos = p,
@@ -168,8 +175,7 @@ pub fn rewrite_info_port(data: &mut [u8], new_port: u16) -> bool {
         }
     }
 
-    // app_id(u16) + players(u8) + max(u8) + bots(u8)
-    // + type(u8) + env(u8) + vis(u8) + vac(u8) = 9 bytes
+    // app_id(2) + players(1) + max(1) + bots(1) + type(1) + env(1) + vis(1) + vac(1)
     if pos + 9 > data.len() {
         return false;
     }
@@ -199,23 +205,15 @@ pub fn rewrite_info_port(data: &mut [u8], new_port: u16) -> bool {
 
 // ── Password injection ──────────────────────────────────────────────
 
-/// Byte offset where the NUL-terminated strings begin inside a
-/// `C2S_CONNECT` payload.  Layout before this point:
-///   protocol_version(i32) + auth_protocol(i32) + challenge(i32) + client_challenge(i32) = 16 bytes.
-const CONNECT_STRINGS_OFFSET: usize = 16;
-
-/// Replace the password field inside a `C2S_CONNECT` **payload**
-/// (i.e. the bytes returned by [`extract_connect_payload`], *without*
-/// the 5-byte OOB header).
-///
-/// Returns the modified payload, or `None` if the payload is too short
-/// or the name/password NUL terminators cannot be found.
+/// Replace the password field inside a C2S_CONNECT payload (without the
+/// 5-byte OOB header).  Lets the proxy inject a backend-specific password
+/// so backends can be password-protected from direct joins.
 pub fn replace_connect_password(payload: &[u8], new_password: &str) -> Option<Vec<u8>> {
     if payload.len() <= CONNECT_STRINGS_OFFSET {
         return None;
     }
 
-    // name\0 starts at offset 16
+    // name\0 starts at CONNECT_STRINGS_OFFSET
     let strings = &payload[CONNECT_STRINGS_OFFSET..];
     let name_nul = strings.iter().position(|&b| b == 0)?;
     let pw_start = CONNECT_STRINGS_OFFSET + name_nul + 1;
@@ -223,13 +221,11 @@ pub fn replace_connect_password(payload: &[u8], new_password: &str) -> Option<Ve
         return None;
     }
 
-    // Find the old password's NUL terminator.
     let old_pw_nul = payload[pw_start..]
         .iter()
         .position(|&b| b == 0)
         .map(|i| pw_start + i)?;
 
-    // Rebuild: [everything before pw_start][new_password\0][everything after old NUL]
     let mut out = Vec::with_capacity(payload.len() + new_password.len());
     out.extend_from_slice(&payload[..pw_start]);
     out.extend_from_slice(new_password.as_bytes());
@@ -240,9 +236,8 @@ pub fn replace_connect_password(payload: &[u8], new_password: &str) -> Option<Ve
     Some(out)
 }
 
-/// Replace the password inside a **full** `C2S_CONNECT` packet (including
-/// the 4-byte OOB header and type byte).  Returns `None` if the packet
-/// is not a valid `C2S_CONNECT` or the password field cannot be located.
+/// Same as `replace_connect_password` but operates on a full C2S_CONNECT
+/// packet (with OOB header).
 pub fn inject_connect_password(packet: &[u8], new_password: &str) -> Option<Vec<u8>> {
     let payload = extract_connect_payload(packet)?;
     let new_payload = replace_connect_password(&payload, new_password)?;
@@ -264,7 +259,7 @@ pub fn describe_packet(data: &[u8]) -> String {
         Packet::Channel => {
             let seq = read_seq(data);
             let ack = read_ack(data);
-            let flags = PacketFlags::from(data[8]);
+            let flags = PacketFlags::from_bits_truncate(data[8]);
             format!(
                 "CHAN(seq={}, ack={}, flags={}, {} bytes)",
                 seq,

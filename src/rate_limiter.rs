@@ -3,14 +3,16 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 
-pub const CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
-pub const ENTRY_TTL: Duration = Duration::from_secs(60);
+pub(crate) const CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
+pub(crate) const ENTRY_TTL: Duration = Duration::from_secs(60);
 
+#[derive(Debug)]
 pub struct RateLimiter {
     entries: DashMap<IpAddr, RateWindow>,
     limit: u32,
 }
 
+#[derive(Debug)]
 struct RateWindow {
     count: u32,
     window_start: Instant,
@@ -34,7 +36,7 @@ impl RateLimiter {
             window_start: now,
         });
 
-        // Reset window if expired (>= 1 second elapsed)
+        // Reset if the 1-second window expired.
         if now.duration_since(entry.window_start) >= Duration::from_secs(1) {
             entry.count = 1;
             entry.window_start = now;

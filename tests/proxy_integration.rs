@@ -69,7 +69,9 @@ async fn start_proxy(toml_str: &str) -> (SessionStore, SocketAddr, tokio::task::
     let config = Config::parse(toml_str).unwrap();
     let config = Arc::new(ArcSwap::new(Arc::new(config)));
     let sessions = SessionStore::new();
-    let proxy = Proxy::new(config, sessions.clone(), empty_health_map(), None).await.unwrap();
+    let proxy = Proxy::new(config, sessions.clone(), empty_health_map())
+        .await
+        .unwrap();
     let proxy_addr = proxy.listener().local_addr().unwrap();
     let handle = tokio::spawn(async move {
         proxy.run().await.ok();
@@ -92,7 +94,9 @@ async fn start_proxy_with_transfer(
     let config = Arc::new(ArcSwap::new(Arc::new(config)));
     let sessions = SessionStore::new();
     let health_map = empty_health_map();
-    let proxy = Proxy::new(config.clone(), sessions.clone(), health_map.clone(), None).await.unwrap();
+    let proxy = Proxy::new(config.clone(), sessions.clone(), health_map.clone())
+        .await
+        .unwrap();
     let proxy_addr = proxy.listener().local_addr().unwrap();
     let listener = proxy.listener();
     let transfer_engine = TransferEngine::new(sessions.clone(), listener, config, health_map)
@@ -283,45 +287,6 @@ async fn same_client_reuses_session() {
     handle.abort();
 }
 
-/// Test: transferring a client to a different backend.
-/// After transfer, packets should arrive at the new backend.
-#[tokio::test]
-async fn transfer_client_to_new_backend() {
-    let (backend_a, port_a) = ephemeral_socket().await;
-    let (backend_b, port_b) = ephemeral_socket().await;
-    let toml = make_config(0, &[("lobby", port_a, true), ("darkrp", port_b, false)]);
-    let (sessions, proxy_addr, handle) = start_proxy(&toml).await;
-
-    let (client, _) = ephemeral_socket().await;
-
-    // Client connects — handshake should go to lobby (default)
-    let handshake = make_getchallenge();
-    client.send_to(&handshake, proxy_addr).await.unwrap();
-    let mut buf = [0u8; 1500];
-    let (len, _) = recv_timeout(&backend_a, &mut buf, 500, "lobby recv").await;
-    assert_eq!(&buf[..len], &handshake[..]);
-
-    // Transfer the client to darkrp
-    let client_addr = client.local_addr().unwrap();
-    let new_backend: SocketAddr = format!("127.0.0.1:{port_b}").parse().unwrap();
-    assert!(sessions.transfer(&client_addr, new_backend, "darkrp".to_string()));
-
-    // Next packet should go to darkrp, NOT lobby
-    let pkt = make_channel_packet(1, 0, b"after_transfer");
-    client.send_to(&pkt, proxy_addr).await.unwrap();
-    let (len, _) = recv_timeout(&backend_b, &mut buf, 500, "darkrp recv after transfer").await;
-    assert_eq!(&buf[..len], &pkt[..]);
-
-    // lobby should NOT receive it (use a short timeout)
-    let result = timeout(Duration::from_millis(100), backend_a.recv_from(&mut buf)).await;
-    assert!(
-        result.is_err(),
-        "Lobby should not receive packets after transfer"
-    );
-
-    handle.abort();
-}
-
 /// Test: session expiry — after inactivity, the session is reaped.
 #[tokio::test]
 async fn session_timeout_reaping() {
@@ -340,7 +305,7 @@ async fn session_timeout_reaping() {
     // Wait, then reap with a very short timeout
     tokio::time::sleep(Duration::from_millis(50)).await;
     let expired = sessions.expire_inactive(Duration::from_millis(10));
-    assert_eq!(expired, 1);
+    assert_eq!(expired.len(), 1);
     assert_eq!(sessions.active_count(), 0);
 
     // Total created should still be 1
@@ -678,7 +643,10 @@ async fn oob_handshake_simulation() {
     let (_len, _) = recv_timeout(&proxy_sock, &mut buf, 500, "proxy recv challenge").await;
     assert_eq!(&buf[..4], &OOB_HEADER);
     assert_eq!(buf[4], OobType::S2cChallenge as u8);
-    let challenge = i32::from_le_bytes(buf[5..9].try_into().unwrap());
+    // With magic prefix, server_challenge is at offset 9
+    let magic = i32::from_le_bytes(buf[5..9].try_into().unwrap());
+    assert_eq!(magic, sv_proxy::protocol::S2C_MAGICVERSION);
+    let challenge = i32::from_le_bytes(buf[9..13].try_into().unwrap());
     assert_eq!(challenge, 12345);
 
     // Step 3: Proxy sends connect with the challenge
@@ -721,7 +689,9 @@ fn build_challenge_response_test(challenge: i32) -> Vec<u8> {
     let mut pkt = Vec::new();
     pkt.extend_from_slice(&OOB_HEADER);
     pkt.push(OobType::S2cChallenge as u8);
+    pkt.extend_from_slice(&sv_proxy::protocol::S2C_MAGICVERSION.to_le_bytes());
     pkt.extend_from_slice(&challenge.to_le_bytes());
+    pkt.extend_from_slice(&0i32.to_le_bytes()); // client_challenge echo
     pkt.extend_from_slice(&3i32.to_le_bytes()); // auth protocol
     pkt.extend_from_slice(&[0; 16]); // padding
     pkt
@@ -1355,7 +1325,9 @@ async fn graceful_shutdown_disconnects_clients() {
     let config = Config::parse(&toml).unwrap();
     let config = Arc::new(ArcSwap::new(Arc::new(config)));
     let sessions = SessionStore::new();
-    let proxy = Proxy::new(config, sessions.clone(), empty_health_map(), None).await.unwrap();
+    let proxy = Proxy::new(config, sessions.clone(), empty_health_map())
+        .await
+        .unwrap();
     let proxy_addr = proxy.listener().local_addr().unwrap();
     let listener = proxy.listener();
 
@@ -1460,7 +1432,9 @@ async fn transfer_full_oob_handshake() {
         let mut resp = Vec::new();
         resp.extend_from_slice(&OOB_HEADER);
         resp.push(OobType::S2cChallenge as u8);
+        resp.extend_from_slice(&sv_proxy::protocol::S2C_MAGICVERSION.to_le_bytes());
         resp.extend_from_slice(&challenge.to_le_bytes());
+        resp.extend_from_slice(&0i32.to_le_bytes()); // client_challenge echo
         resp.extend_from_slice(&3i32.to_le_bytes()); // auth protocol
         resp.extend_from_slice(&[0; 16]); // padding
         bb.send_to(&resp, from).await.unwrap();
@@ -1499,15 +1473,13 @@ async fn transfer_full_oob_handshake() {
 
     // 5. Session should now point to arena
     {
-        let session = sessions.get_session(&client_addr).unwrap();
         let expected_addr: SocketAddr = format!("127.0.0.1:{port_b}").parse().unwrap();
-        assert_eq!(session.backend_addr, expected_addr);
-        assert_eq!(session.backend_name, "arena");
-        assert!(
-            !session
-                .transferring
-                .load(std::sync::atomic::Ordering::Relaxed)
+        assert_eq!(
+            sessions.get_backend_addr(&client_addr).unwrap(),
+            expected_addr
         );
+        assert_eq!(sessions.get_backend_name(&client_addr).unwrap(), "arena");
+        assert!(!sessions.is_transferring(&client_addr));
     }
 
     // 6. Drain signon resets that the client received during transfer
@@ -1663,7 +1635,9 @@ async fn password_injection_on_transfer() {
         let mut resp = Vec::new();
         resp.extend_from_slice(&OOB_HEADER);
         resp.push(OobType::S2cChallenge as u8);
+        resp.extend_from_slice(&sv_proxy::protocol::S2C_MAGICVERSION.to_le_bytes());
         resp.extend_from_slice(&challenge.to_le_bytes());
+        resp.extend_from_slice(&0i32.to_le_bytes()); // client_challenge echo
         resp.extend_from_slice(&3i32.to_le_bytes());
         resp.extend_from_slice(&[0; 16]);
         bb.send_to(&resp, from).await.unwrap();
@@ -1699,8 +1673,7 @@ async fn password_injection_on_transfer() {
     handshake_handler.await.unwrap();
 
     // Session should now point to arena
-    let session = sessions.get_session(&client_addr).unwrap();
-    assert_eq!(session.backend_name, "arena");
+    assert_eq!(sessions.get_backend_name(&client_addr).unwrap(), "arena");
 
     handle.abort();
 }

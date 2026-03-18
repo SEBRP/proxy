@@ -127,14 +127,28 @@ fn challenge_request_format() {
 }
 
 #[test]
-fn parse_challenge() {
+fn parse_challenge_with_magic() {
+    // Modern SRCDS format: magic + server_challenge + ...
     let mut pkt = Vec::new();
     pkt.extend_from_slice(&OOB_HEADER);
     pkt.push(OobType::S2cChallenge as u8);
+    pkt.extend_from_slice(&S2C_MAGICVERSION.to_le_bytes());
     pkt.extend_from_slice(&12345i32.to_le_bytes());
     pkt.extend_from_slice(&[0; 16]);
 
     assert_eq!(parse_challenge_response(&pkt), Some(12345));
+}
+
+#[test]
+fn parse_challenge_legacy() {
+    // Legacy format without magic: server_challenge as first field
+    let mut pkt = Vec::new();
+    pkt.extend_from_slice(&OOB_HEADER);
+    pkt.push(OobType::S2cChallenge as u8);
+    pkt.extend_from_slice(&67890i32.to_le_bytes());
+    pkt.extend_from_slice(&[0; 16]);
+
+    assert_eq!(parse_challenge_response(&pkt), Some(67890));
 }
 
 #[test]
@@ -203,7 +217,7 @@ fn sniff_disconnect_choked_not_false_positive() {
     let mut pkt = vec![0u8; 16];
     pkt[0..4].copy_from_slice(&100u32.to_le_bytes());
     pkt[4..8].copy_from_slice(&99u32.to_le_bytes());
-    pkt[8] = PacketFlags::CHOKED.0;
+    pkt[8] = PacketFlags::CHOKED.bits();
     pkt[9] = 0x01;
     pkt[10] = 0x03;
     assert!(
@@ -217,7 +231,7 @@ fn sniff_disconnect_choked_real_disconnect() {
     let mut pkt = vec![0u8; 16];
     pkt[0..4].copy_from_slice(&100u32.to_le_bytes());
     pkt[4..8].copy_from_slice(&99u32.to_le_bytes());
-    pkt[8] = PacketFlags::CHOKED.0;
+    pkt[8] = PacketFlags::CHOKED.bits();
     pkt[9] = 0x02;
     pkt[10] = 0x01;
     assert!(sniff_disconnect(&pkt));
@@ -240,7 +254,7 @@ fn sniff_disconnect_challenge_real_disconnect() {
     let mut pkt = vec![0u8; 18];
     pkt[0..4].copy_from_slice(&100u32.to_le_bytes());
     pkt[4..8].copy_from_slice(&99u32.to_le_bytes());
-    pkt[8] = PacketFlags::CHALLENGE.0;
+    pkt[8] = PacketFlags::CHALLENGE.bits();
     pkt[9..13].copy_from_slice(&[0xAB, 0xCD, 0xEF, 0x12]);
     pkt[13] = 0x01;
     assert!(sniff_disconnect(&pkt));
@@ -251,7 +265,7 @@ fn sniff_disconnect_choked_and_challenge() {
     let mut pkt = vec![0u8; 18];
     pkt[0..4].copy_from_slice(&100u32.to_le_bytes());
     pkt[4..8].copy_from_slice(&99u32.to_le_bytes());
-    pkt[8] = (PacketFlags::CHOKED | PacketFlags::CHALLENGE).0;
+    pkt[8] = (PacketFlags::CHOKED | PacketFlags::CHALLENGE).bits();
     pkt[9] = 0x01;
     pkt[10..14].copy_from_slice(&[0x01, 0x00, 0x00, 0x00]);
     pkt[14] = 0x03;
@@ -286,7 +300,7 @@ fn sniff_disconnect_reliable_skipped() {
     let mut pkt = vec![0u8; 16];
     pkt[0..4].copy_from_slice(&100u32.to_le_bytes());
     pkt[4..8].copy_from_slice(&99u32.to_le_bytes());
-    pkt[8] = PacketFlags::RELIABLE.0;
+    pkt[8] = PacketFlags::RELIABLE.bits();
     pkt[9] = 0x01;
     assert!(
         !sniff_disconnect(&pkt),
@@ -536,7 +550,7 @@ fn classify_all_oob_variants() {
 
 #[test]
 fn packet_flags_describe() {
-    assert_eq!(PacketFlags(0).describe(), "none");
+    assert_eq!(PacketFlags::empty().describe(), "none");
     assert_eq!(PacketFlags::RELIABLE.describe(), "REL");
     assert_eq!(
         (PacketFlags::RELIABLE | PacketFlags::CHOKED).describe(),

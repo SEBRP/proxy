@@ -7,18 +7,14 @@ use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 
 use crate::protocol::{
-    MAX_PACKET_SIZE, Packet, SeqTranslator, classify, describe_packet, hex_prefix, read_seq,
-    sniff_disconnect,
+    MAX_PACKET_SIZE, Packet, SeqTranslator, build_channel_disconnect, classify, describe_packet,
+    hex_prefix, read_seq, sniff_disconnect,
 };
 use crate::session::SessionStore;
 
 /// Spawn a backend→client relay task.
 ///
-/// Receives packets from `backend_socket`, translates sequence numbers via
-/// `translator`, and forwards them to `client_addr` through `listener`.
-/// Handles disconnect detection, panic recovery, and metrics.
-///
-/// Used by both the initial connection (with [`SeqTranslator::ZERO`]) and
+/// Used for both the initial connection (`SeqTranslator::ZERO`) and
 /// post-transfer connections (with a real offset translator).
 pub fn spawn_backend_relay(
     backend_socket: Arc<UdpSocket>,
@@ -38,6 +34,9 @@ pub fn spawn_backend_relay(
         let result = std::panic::AssertUnwindSafe(async {
             let mut buf = [0u8; MAX_PACKET_SIZE];
             let mut pkt_count: u64 = 0;
+            // Tracks whether we exited cleanly (backend disconnect handled)
+            // or due to an error (need to notify client + clean up session).
+            let mut clean_exit = false;
             loop {
                 match backend_socket.recv_from(&mut buf).await {
                     Ok((len, from)) => {
@@ -71,6 +70,7 @@ pub fn spawn_backend_relay(
                             sessions.remove(&client_addr);
                             metrics::counter!("disconnects_total", "reason" => "backend")
                                 .increment(1);
+                            clean_exit = true;
                             break;
                         }
 
@@ -108,6 +108,19 @@ pub fn spawn_backend_relay(
                     }
                 }
             }
+
+            // Error exit: relay died unexpectedly. Notify client and backend
+            // so neither side holds a ghost connection for sv_timeout.
+            if !clean_exit && sessions.contains(&client_addr) {
+                let out_seq = last_backend_seq.load(Ordering::Relaxed).wrapping_add(1);
+                let reason = "Connection to backend lost";
+                let pkt = build_channel_disconnect(out_seq, 0, reason);
+                let _ = listener.send_to(&pkt, client_addr).await;
+                let _ = backend_socket.send_to(&pkt, expected_backend).await;
+                sessions.remove(&client_addr);
+                metrics::counter!("disconnects_total", "reason" => "relay_error").increment(1);
+            }
+
             tracing::debug!(
                 "Relay task for {} exiting (relayed {} backend packets)",
                 client_addr,
@@ -122,7 +135,15 @@ pub fn spawn_backend_relay(
                 .unwrap_or("unknown");
             tracing::error!("Relay task for {} panicked: {}", client_addr, msg);
             metrics::counter!("relay_panics_total").increment(1);
-            sessions.remove(&client_addr);
+            if sessions.contains(&client_addr) {
+                let out_seq = last_backend_seq.load(Ordering::Relaxed).wrapping_add(1);
+                let reason = "Internal proxy error";
+                let pkt = build_channel_disconnect(out_seq, 0, reason);
+                let _ = listener.send_to(&pkt, client_addr).await;
+                let _ = backend_socket.send_to(&pkt, expected_backend).await;
+                sessions.remove(&client_addr);
+                metrics::counter!("disconnects_total", "reason" => "relay_panic").increment(1);
+            }
         }
     })
 }

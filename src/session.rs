@@ -9,7 +9,7 @@ use tokio::task::JoinHandle;
 
 use crate::protocol::SeqTranslator;
 
-pub type SessionId = SocketAddr;
+pub(crate) type SessionId = SocketAddr;
 
 pub struct Session {
     pub client_addr: SocketAddr,
@@ -94,6 +94,7 @@ impl SessionStore {
             Entry::Vacant(e) => {
                 e.insert(session);
                 self.total_created.fetch_add(1, Ordering::Relaxed);
+                self.update_gauges();
                 true
             }
             Entry::Occupied(_) => false,
@@ -116,20 +117,8 @@ impl SessionStore {
         self.inner.get(client_addr).map(|s| s.backend_addr)
     }
 
-    pub fn transfer(
-        &self,
-        client_addr: &SocketAddr,
-        new_backend_addr: SocketAddr,
-        new_backend_name: String,
-    ) -> bool {
-        if let Some(mut session) = self.inner.get_mut(client_addr) {
-            session.backend_addr = new_backend_addr;
-            session.backend_name = new_backend_name;
-            session.last_activity = Instant::now();
-            true
-        } else {
-            false
-        }
+    pub fn get_backend_name(&self, client_addr: &SocketAddr) -> Option<String> {
+        self.inner.get(client_addr).map(|s| s.backend_name.clone())
     }
 
     pub fn get_session(
@@ -164,12 +153,16 @@ impl SessionStore {
             .map(|s| s.last_backend_seq.clone())
     }
 
+    /// # Panics
+    /// Panics if the `cached_connect_payload` mutex is poisoned.
     pub fn set_cached_connect(&self, client_addr: &SocketAddr, payload: Vec<u8>) {
         if let Some(session) = self.inner.get(client_addr) {
             *session.cached_connect_payload.lock().unwrap() = Some(payload);
         }
     }
 
+    /// # Panics
+    /// Panics if the `seq_translator` mutex is poisoned.
     pub fn complete_transfer(
         &self,
         client_addr: &SocketAddr,
@@ -189,12 +182,14 @@ impl SessionStore {
             session.transferring.store(false, Ordering::Release);
             session.last_activity = Instant::now();
         }
+        self.update_gauges();
     }
 
     pub fn remove(&self, client_addr: &SocketAddr) -> Option<Session> {
         self.inner.remove(client_addr).map(|(_, s)| {
             let duration = Instant::now().duration_since(s.connected_at).as_secs_f64();
             metrics::histogram!("session_duration_seconds").record(duration);
+            self.update_gauges();
             s
         })
     }
@@ -215,31 +210,46 @@ impl SessionStore {
         self.total_created.load(Ordering::Relaxed)
     }
 
-    pub fn expire_inactive(&self, timeout: std::time::Duration) -> usize {
+    /// Find and remove sessions that have been idle longer than `timeout`.
+    /// Returns the removed sessions so callers can send disconnect packets
+    /// to both the client and backend.
+    pub fn expire_inactive(&self, timeout: std::time::Duration) -> Vec<(SocketAddr, Session)> {
         let now = Instant::now();
-        let before = self.inner.len();
-        self.inner.retain(|addr, session| {
-            // Never reap a session mid-transfer
-            if session.transferring.load(Ordering::Relaxed) {
-                return true;
+
+        // Collect addresses to remove — can't send async disconnects inside
+        // DashMap::retain because retain takes a sync closure.
+        let mut to_remove = Vec::new();
+        for entry in self.inner.iter() {
+            // Mid-transfer sessions are idle by design (client is loading).
+            if entry.value().transferring.load(Ordering::Relaxed) {
+                continue;
             }
-            let idle = now.duration_since(session.last_activity);
+            let idle = now.duration_since(entry.value().last_activity);
             if idle >= timeout {
                 tracing::info!(
                     "Reaping session {} → {} (idle {:.1}s, timeout {:.1}s, connected {:.1}s)",
-                    addr,
-                    session.backend_name,
+                    entry.key(),
+                    entry.value().backend_name,
                     idle.as_secs_f64(),
                     timeout.as_secs_f64(),
-                    now.duration_since(session.connected_at).as_secs_f64(),
+                    now.duration_since(entry.value().connected_at).as_secs_f64(),
                 );
+                to_remove.push(*entry.key());
+            }
+        }
+
+        let mut expired = Vec::with_capacity(to_remove.len());
+        for addr in to_remove {
+            if let Some((_, session)) = self.inner.remove(&addr) {
                 metrics::histogram!("session_duration_seconds")
                     .record(now.duration_since(session.connected_at).as_secs_f64());
-                return false;
+                expired.push((addr, session));
             }
-            true
-        });
-        before - self.inner.len()
+        }
+        if !expired.is_empty() {
+            self.update_gauges();
+        }
+        expired
     }
 
     pub fn sessions_for_backend(&self, backend: SocketAddr) -> Vec<SocketAddr> {
@@ -267,15 +277,32 @@ impl SessionStore {
     }
 
     pub fn server_counts(&self) -> Vec<(String, usize)> {
+        let mut result: Vec<_> = self.count_by_server().into_iter().collect();
+        result.sort_by(|a, b| a.0.cmp(&b.0));
+        result
+    }
+
+    /// Count sessions grouped by backend name.
+    /// Shared implementation for `server_counts` and `update_gauges`.
+    fn count_by_server(&self) -> std::collections::HashMap<String, usize> {
         let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         for entry in self.inner.iter() {
             *counts
                 .entry(entry.value().backend_name.clone())
                 .or_default() += 1;
         }
-        let mut result: Vec<_> = counts.into_iter().collect();
-        result.sort_by(|a, b| a.0.cmp(&b.0));
-        result
+        counts
+    }
+}
+
+impl SessionStore {
+    /// Recalculate all session gauges from the authoritative DashMap.
+    /// Called on every insert/remove so Prometheus never sees stale counts.
+    fn update_gauges(&self) {
+        metrics::gauge!("sessions_active").set(self.inner.len() as f64);
+        for (server, count) in self.count_by_server() {
+            metrics::gauge!("sessions_active_per_server", "server" => server).set(count as f64);
+        }
     }
 }
 

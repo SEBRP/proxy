@@ -7,6 +7,7 @@ use tokio::net::UdpSocket;
 use tracing::Level;
 
 use crate::config::Config;
+use crate::protocol::build_channel_disconnect;
 use crate::session::{SessionSnapshot, SessionStore};
 use crate::steam_auth::{SteamAuthHandle, SteamAuthStatus};
 use crate::transfer::TransferEngine;
@@ -84,6 +85,13 @@ pub struct TransferPopup {
     pub state: PopupState,
 }
 
+#[derive(Debug, Clone)]
+pub struct KickPopup {
+    pub player_addr: SocketAddr,
+    pub player_display: String,
+    pub current_server: String,
+}
+
 /// TUI application state — refreshed every tick from live data
 pub struct App {
     pub config: Arc<ArcSwap<Config>>,
@@ -102,6 +110,7 @@ pub struct App {
     pub players: Vec<SessionSnapshot>,
     pub logs: VecDeque<LogEntry>,
     pub transfer_popup: Option<TransferPopup>,
+    pub kick_popup: Option<KickPopup>,
     pub steam_auth_status: SteamAuthStatus,
     pub should_quit: bool,
 }
@@ -130,6 +139,7 @@ impl App {
             players: Vec::new(),
             logs: VecDeque::with_capacity(MAX_LOG_LINES),
             transfer_popup: None,
+            kick_popup: None,
             steam_auth_status: SteamAuthStatus::Stopped,
             should_quit: false,
         }
@@ -365,6 +375,57 @@ impl App {
         }
     }
 
+    pub fn open_kick_popup(&mut self) {
+        if let Some(player) = self.selected_player().cloned() {
+            self.kick_popup = Some(KickPopup {
+                player_addr: player.client_addr,
+                player_display: player.client_addr.to_string(),
+                current_server: player.backend_name.clone(),
+            });
+        }
+    }
+
+    pub fn close_kick_popup(&mut self) {
+        self.kick_popup = None;
+    }
+
+    pub fn confirm_kick(&mut self) {
+        let popup = match self.kick_popup.take() {
+            Some(p) => p,
+            None => return,
+        };
+        let addr = popup.player_addr;
+        if let Some(session) = self.sessions.get_session(&addr) {
+            let out_seq = session
+                .last_backend_seq
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .wrapping_add(1);
+            let in_ack = session
+                .last_client_seq
+                .load(std::sync::atomic::Ordering::Relaxed);
+
+            // Notify client
+            let client_pkt = build_channel_disconnect(out_seq, in_ack, "Kicked by operator");
+
+            // Notify backend so it frees the player slot immediately.
+            let backend_socket = session.backend_socket.clone();
+            let backend_addr = session.backend_addr;
+            drop(session);
+
+            if let Some(ref listener) = self.listener {
+                let listener = listener.clone();
+                tokio::spawn(async move {
+                    let _ = listener.send_to(&client_pkt, addr).await;
+                    let backend_pkt = build_channel_disconnect(out_seq, 0, "Kicked by operator");
+                    let _ = backend_socket.send_to(&backend_pkt, backend_addr).await;
+                });
+            }
+        }
+        self.sessions.remove(&addr);
+        metrics::counter!("disconnects_total", "reason" => "kick").increment(1);
+        tracing::info!("Kicked client {} (operator)", addr);
+    }
+
     /// Set the selected server as the default (in-memory via ArcSwap).
     pub fn set_default_server(&mut self) {
         if self.servers.is_empty() {
@@ -406,15 +467,17 @@ impl App {
     }
 
     /// Restart the Steam auth subsystem (re-reads config).
+    /// Only triggers when current status is Online or Error to prevent
+    /// duplicate restarts from rapid key presses.
     pub fn restart_steam_auth(&self) {
         if let Some(ref sa) = self.steam_auth {
+            let status = sa.status();
+            if status != SteamAuthStatus::Online && status != SteamAuthStatus::Error {
+                tracing::debug!("Steam restart ignored — already {}", status);
+                return;
+            }
             if let Some(ref listener) = self.listener {
-                crate::steam_auth::restart_steam_auth(
-                    sa,
-                    self.config.clone(),
-                    //self.sessions.clone(),
-                    listener.clone(),
-                );
+                crate::steam_auth::restart_steam_auth(sa, self.config.clone(), listener.clone());
                 tracing::info!("Steam auth restart requested");
             }
         }

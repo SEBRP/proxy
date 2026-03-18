@@ -1,17 +1,40 @@
 use std::fmt;
 
-/// Standard UDP MTU for Source Engine.
+/// Caps recv buffer size; larger datagrams are truncated by the OS.
+/// Src: engine/net_ws.cpp NET_MAX_MESSAGE
 pub const MAX_PACKET_SIZE: usize = 1500;
 
 // ── Source Engine packet framing ────────────────────────────────────
-// Reference: https://developer.valvesoftware.com/wiki/Server_queries
-//            https://developer.valvesoftware.com/wiki/Source_RCON_Protocol
-//            engine/net_chan.cpp, engine/net_ws.cpp in Source SDK 2013
+// Src: engine/net_chan.cpp, engine/net_ws.cpp in Source SDK 2013
+//      https://developer.valvesoftware.com/wiki/Server_queries
 
 pub const OOB_HEADER: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFF];
 
 /// Source Engine writes split header as little-endian i32 `-2` (0xFFFFFFFE).
 pub const SPLIT_HEADER: [u8; 4] = [0xFE, 0xFF, 0xFF, 0xFF];
+
+/// GMod / modern Source clients reject S2C_CHALLENGE without this magic,
+/// showing "Server has not updated to the most recent version" and never
+/// sending C2S_CONNECT.
+/// Src: engine/baseserver.cpp CBaseServer::ReplyChallenge (writes magic),
+///      engine/cl_main.cpp CClientState::ConnectionStart (validates it).
+pub const S2C_MAGICVERSION: i32 = 0x5A4F4933_u32 as i32;
+
+// ── C2S_CONNECT payload layout (after OOB header + type byte) ───────
+// Src: engine/cl_main.cpp CClientState::SendConnectPacket
+//
+//  Offset 0: protocol_version  (i32)
+//  Offset 4: auth_protocol     (i32)
+//  Offset 8: server_challenge   (i32)   ← CONNECT_CHALLENGE_OFFSET
+//  Offset 12: client_challenge  (i32)
+//  Offset 16: name\0 password\0 …       ← CONNECT_STRINGS_OFFSET
+
+/// Byte offset of server_challenge inside a C2S_CONNECT payload.
+pub const CONNECT_CHALLENGE_OFFSET: usize = 8;
+
+/// Byte offset past the four i32 fixed fields where the NUL-terminated
+/// name and password strings begin.
+pub const CONNECT_STRINGS_OFFSET: usize = 16;
 
 // ── Top-level packet classification ─────────────────────────────────
 
@@ -31,8 +54,8 @@ pub enum Packet {
 }
 
 // ── OOB packet types (connectionless) ───────────────────────────────
-// Reference: https://developer.valvesoftware.com/wiki/Server_queries
-//            engine/baseserver.cpp :: CBaseServer::ProcessConnectionlessPacket
+// Src: engine/baseserver.cpp CBaseServer::ProcessConnectionlessPacket
+//      https://developer.valvesoftware.com/wiki/Server_queries
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -101,12 +124,12 @@ impl fmt::Display for OobType {
     }
 }
 
-/// Extra Data Flag — port field present in A2S_INFO response.
+/// Needed by `rewrite_info_port` to locate the port field in S2C_INFO.
+/// Src: https://developer.valvesoftware.com/wiki/Server_queries#Response_Format
 pub const EDF_PORT: u8 = 0x80;
 
 // ── Channel (in-band) net message types ─────────────────────────────
-// Reference: engine/net_chan.h :: INetMessage enumeration
-//            public/inetmsghandler.h in Source SDK 2013
+// Src: engine/net_chan.h, public/inetmsghandler.h in Source SDK 2013
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -136,11 +159,12 @@ impl TryFrom<u8> for NetMessage {
     }
 }
 
-/// Number of bits used to encode the net message type in Source Engine's bit stream.
+/// Source Engine packs net message types into 6 bits.
+/// Src: engine/net_chan.cpp CNetChan::ProcessMessages
 pub const NETMSG_TYPE_BITS: u32 = 6;
 
 // ── Signon states ───────────────────────────────────────────────────
-// Reference: public/const.h :: SIGNONSTATE_* in Source SDK 2013
+// Src: public/const.h SIGNONSTATE_* in Source SDK 2013
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -171,24 +195,21 @@ impl TryFrom<u8> for SignonState {
 }
 
 // ── Channel packet flags ────────────────────────────────────────────
-// Reference: engine/net_chan.h :: PACKET_FLAG_* in Source SDK 2013
+// Src: engine/net_chan.h PACKET_FLAG_* in Source SDK 2013
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PacketFlags(pub u8);
+bitflags::bitflags! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct PacketFlags: u8 {
+        const RELIABLE   = 1 << 0;
+        const COMPRESSED = 1 << 1;
+        const ENCRYPTED  = 1 << 2;
+        const SPLIT      = 1 << 3;
+        const CHOKED     = 1 << 4;
+        const CHALLENGE  = 1 << 5;
+    }
+}
 
 impl PacketFlags {
-    pub const RELIABLE: Self = Self(1 << 0);
-    pub const COMPRESSED: Self = Self(1 << 1);
-    pub const ENCRYPTED: Self = Self(1 << 2);
-    pub const SPLIT: Self = Self(1 << 3);
-    pub const CHOKED: Self = Self(1 << 4);
-    pub const CHALLENGE: Self = Self(1 << 5);
-
-    #[inline]
-    pub const fn contains(self, flag: Self) -> bool {
-        self.0 & flag.0 == flag.0
-    }
-
     /// Human-readable flag names for logging (e.g. "REL|CHOKE").
     pub fn describe(self) -> String {
         let mut names = Vec::new();
@@ -215,27 +236,5 @@ impl PacketFlags {
         } else {
             names.join("|")
         }
-    }
-}
-
-impl From<u8> for PacketFlags {
-    fn from(b: u8) -> Self {
-        Self(b)
-    }
-}
-
-impl std::ops::BitOr for PacketFlags {
-    type Output = Self;
-    #[inline]
-    fn bitor(self, rhs: Self) -> Self {
-        Self(self.0 | rhs.0)
-    }
-}
-
-impl std::ops::BitAnd for PacketFlags {
-    type Output = Self;
-    #[inline]
-    fn bitand(self, rhs: Self) -> Self {
-        Self(self.0 & rhs.0)
     }
 }
