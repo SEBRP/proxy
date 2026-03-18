@@ -88,23 +88,13 @@ impl TransferEngine {
             client_addr, new_backend_name, new_backend_addr
         );
 
-        let (last_backend_seq, last_client_seq, cached_connect) = {
+        let cached_connect = {
             let session = self
                 .sessions
                 .get_session(&client_addr)
                 .context("Session not found for client")?;
-
-            let backend_seq = session.last_backend_seq.load(Ordering::Acquire);
-            let client_seq = session.last_client_seq.load(Ordering::Acquire);
-            let connect = session.cached_connect_payload.lock().unwrap().clone();
-
-            (backend_seq, client_seq, connect)
+            session.cached_connect_payload.lock().unwrap().clone()
         };
-
-        debug!(
-            "Snapshot: backend_seq={}, client_seq={}",
-            last_backend_seq, last_client_seq
-        );
 
         self.sessions.set_transferring(&client_addr, true);
 
@@ -114,7 +104,27 @@ impl TransferEngine {
         let old_backend_socket = self.sessions.get_backend_socket(&client_addr);
         let old_backend_addr = self.sessions.get_backend_addr(&client_addr);
 
+        // Abort relay BEFORE reading sequence numbers — the relay task on
+        // another thread can forward packets between the read and the
+        // abort, making the signon reset seq stale.  The client would
+        // silently drop the stale reset and never enter the loading
+        // screen, causing a timeout.
         self.sessions.abort_relay(&client_addr);
+
+        let (last_backend_seq, last_client_seq) = {
+            let session = self
+                .sessions
+                .get_session(&client_addr)
+                .context("Session not found for client (after relay abort)")?;
+            let backend_seq = session.last_backend_seq.load(Ordering::Acquire);
+            let client_seq = session.last_client_seq.load(Ordering::Acquire);
+            (backend_seq, client_seq)
+        };
+
+        debug!(
+            "Snapshot: backend_seq={}, client_seq={}",
+            last_backend_seq, last_client_seq
+        );
 
         // Gracefully disconnect from the old backend so it frees the
         // player slot immediately instead of waiting for sv_timeout (60s).
