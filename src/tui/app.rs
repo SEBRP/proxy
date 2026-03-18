@@ -395,33 +395,40 @@ impl App {
             None => return,
         };
         let addr = popup.player_addr;
-        if let Some(session) = self.sessions.get_session(&addr) {
-            let out_seq = session
-                .last_backend_seq
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .wrapping_add(1);
-            let in_ack = session
-                .last_client_seq
-                .load(std::sync::atomic::Ordering::Relaxed);
 
-            // Notify client
-            let client_pkt = build_channel_disconnect(out_seq, in_ack, "Kicked by operator");
+        // Abort the relay first so no more backend packets reach the
+        // client — the sequence numbers we read after removal are final.
+        self.sessions.abort_relay(&addr);
+        let session = match self.sessions.remove(&addr) {
+            Some(s) => s,
+            None => return,
+        };
 
-            // Notify backend so it frees the player slot immediately.
-            let backend_socket = session.backend_socket.clone();
-            let backend_addr = session.backend_addr;
-            drop(session);
+        let out_seq = session
+            .last_backend_seq
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1);
+        let in_ack = session
+            .last_client_seq
+            .load(std::sync::atomic::Ordering::Relaxed);
 
-            if let Some(ref listener) = self.listener {
-                let listener = listener.clone();
-                tokio::spawn(async move {
+        let client_pkt = build_channel_disconnect(out_seq, in_ack, "Kicked by operator");
+        let backend_pkt = build_channel_disconnect(out_seq, 0, "Kicked by operator");
+        let backend_socket = session.backend_socket.clone();
+        let backend_addr = session.backend_addr;
+        drop(session);
+
+        if let Some(ref listener) = self.listener {
+            let listener = listener.clone();
+            tokio::spawn(async move {
+                // Send disconnect to client 3× for UDP reliability.
+                for _ in 0..3 {
                     let _ = listener.send_to(&client_pkt, addr).await;
-                    let backend_pkt = build_channel_disconnect(out_seq, 0, "Kicked by operator");
-                    let _ = backend_socket.send_to(&backend_pkt, backend_addr).await;
-                });
-            }
+                }
+                let _ = backend_socket.send_to(&backend_pkt, backend_addr).await;
+            });
         }
-        self.sessions.remove(&addr);
+
         metrics::counter!("disconnects_total", "reason" => "kick").increment(1);
         tracing::info!("Kicked client {} (operator)", addr);
     }

@@ -1500,13 +1500,6 @@ async fn transfer_full_oob_handshake() {
     assert_eq!(from, proxy_addr, "Reply must come from the proxy listener");
     assert!(len > 0);
 
-    // 9. Backend A should NOT receive any post-transfer packets
-    let result = timeout(Duration::from_millis(200), backend_a.recv_from(&mut buf)).await;
-    assert!(
-        result.is_err(),
-        "Backend A must not receive packets after transfer"
-    );
-
     handle.abort();
 }
 

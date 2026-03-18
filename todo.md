@@ -16,17 +16,102 @@
 
 - **Stale auth ticket on long-lived sessions** — The cached `C2S_CONNECT` payload contains the Steam auth ticket from the original connection. Steam auth tickets have a limited lifetime. If a player has been connected for hours before a transfer, the replayed ticket may be rejected by the new backend's `BeginAuthSession()`. The proxy can't refresh it — only the client can generate a new one. This is a design limitation with no easy fix; worth monitoring in production for `S2C_REJECT` with auth-related reasons after transfers.
 
-### Other
+### All Backends Offline rejection
 
-- client disconnecting and reconnecting needs to be faster, bc the client is not reaped from the active players list when disconnecting
-- show proxy in server list
-  - ranking needs to be optimized
-  - show current player count for network capped at like 80 or so?
+- error logs on the daemon when trying to connect without any backend server online
+15:06:21 DEBUG Steam auth: outgoing 6 bytes → 46.165.146.165:38731                          │
+15:06:22 DEBUG Steam handled OOB:A2S_PLAYER(0x55, 9 bytes) from 46.165.146.165:49126        │
+15:06:22 DEBUG Steam auth: outgoing 9 bytes → 46.165.146.165:49126                          │
+15:06:22 DEBUG Steam handled OOB:A2S_PLAYER(0x55, 9 bytes) from 46.165.146.165:49126        │
+15:06:22 DEBUG Steam auth: outgoing 6 bytes → 46.165.146.165:49126                          │
+15:06:22 WARN  Rejecting connection from 46.165.146.165:56782 — all servers offline         │
+15:06:22 DEBUG Issued offline challenge -327948516 to 46.165.146.165:56782                  │
+15:06:26 DEBUG 2 server(s) still offline                                                    │
+15:06:28 WARN  Rejecting connection from 46.165.146.165:56782 — all servers offline         │
+15:06:28 DEBUG Issued offline challenge -306764732 to 46.165.146.165:56782                  │
+15:06:30 DEBUG Steam handled OOB:A2S_PLAYER(0x55, 9 bytes) from 5.39.47.97:54121            │
+15:06:30 DEBUG Steam auth: outgoing 9 bytes → 5.39.47.97:54121                              │
+15:06:30 DEBUG Steam handled OOB:A2S_PLAYER(0x55, 9 bytes) from 5.39.47.97:54121            │
+15:06:30 DEBUG Steam auth: outgoing 6 bytes → 5.39.47.97:54121                              │
+15:06:34 WARN  Rejecting connection from 46.165.146.165:56782 — all servers offline         │
+15:06:34 DEBUG Issued offline challenge -301967894 to 46.165.146.165:56782                  │
+15:06:40 WARN  Rejecting connection from 46.165.146.165:56782 — all servers offline         │
+15:06:40 DEBUG Issued offline challenge -531575725 to 46.165.146.165:56782                  │
+15:06:42 DEBUG 2 server(s) still offline                                                    │
+15:06:46 WARN  Rejecting connection from 46.165.146.165:56782 — all servers offline         │
+15:06:46 DEBUG Issued offline challenge -498385010 to 46.165.146.165:56782                  │
+15:06:52 WARN  Rejecting connection from 46.165.146.165:56782 — all servers offline         │
+15:06:52 DEBUG Issued offline challenge -479203265 to 46.165.146.165:56782
 
-- connect the proxy to the grpc daemon
-  - grpc daemon should announce which servers are currently existing and online aswell
-  - also the rules where an client is routed to should be defined here / synched to the proxy to enable steam id based routing of clients to specific backends (eg for VIP servers or whatever)
-  - the proxy should also forward the real ip of the client to the grpc daemon so the daemon can forward that info to the backend servers
+- error logs on the client
+Connecting to 136.243.171.222:27015...
+Server challenge did not have the correct challenge, ignoring.
+Retrying 136.243.171.222:27015...
+Server challenge did not have the correct challenge, ignoring.
+Retrying 136.243.171.222:27015...
+Server challenge did not have the correct challenge, ignoring.
+Retrying 136.243.171.222:27015...
+Server challenge did not have the correct challenge, ignoring.
+Retrying 136.243.171.222:27015...
+Server challenge did not have the correct challenge, ignoring.
+Retrying 136.243.171.222:27015...
+Server challenge did not have the correct challenge, ignoring.
+Disconnected: Connection failed after 6 retries.
+
+### Transfer Player from one Server to another
+
+- when trying to transfer an player, these daemon logs show up
+15:17:57 INFO  [w1] New client 46.165.146.165:56782 → backend hive-1 (136.243.171.222:27055)│
+via :54958                                                                                  │
+15:17:57 DEBUG Relay task started for 46.165.146.165:56782 (backend 136.243.171.222:27055)  │
+15:17:57 DEBUG Steam handled OOB:A2S_PLAYER(0x55, 9 bytes) from 46.165.146.165:51245        │
+15:17:57 DEBUG Steam auth: outgoing 6 bytes → 46.165.146.165:51245                          │
+15:17:57 DEBUG Backend → 46.165.146.165:56782: OOB:S2C_CHALLENGE(0x41, 39 bytes)            │
+15:17:57 DEBUG [w1] 46.165.146.165:56782 → backend: OOB:C2S_CONNECT(0x6B, 292 bytes)        │
+15:17:57 DEBUG Cached connect payload for 46.165.146.165:56782 (287 bytes)                  │
+15:17:57 DEBUG Injected password for 46.165.146.165:56782 → hive-1                          │
+15:17:58 DEBUG Backend → 46.165.146.165:56782: OOB:S2C_CONNECTION(0x42, 20 bytes)           │
+15:18:01 DEBUG Steam auth: hostname updated to "SEBRP - DEV [1/128]"                        │
+15:18:22 INFO  Transfer 46.165.146.165:56782 → hive-2 (136.243.171.222:27050)               │
+15:18:22 DEBUG Snapshot: backend_seq=490, client_seq=257                                    │
+15:18:22 DEBUG Sent disconnect to old backend 136.243.171.222:27055                         │
+15:18:22 DEBUG [w1] Dropping packet from 46.165.146.165:56782 during transfer (CHAN(seq=259,│
+ack=490, flags=CHOKE|CHAL, 56 bytes))                                                       │
+15:18:22 DEBUG [w1] Dropping packet from 46.165.146.165:56782 during transfer (CHAN(seq=260,ack=490, flags=CHAL, 52 bytes))                                                             │
+15:18:22 INFO  Sent signon reset to 46.165.146.165:56782 (seq=491, 3x)                      │
+15:18:22 DEBUG Transfer handshake: payload len=292, payload[0..16]=18 00 00 00 03 00 00 00  │
+10 D0 66 E3 B9 34 66 0D, client_challenge=0x0D6634B9 (224801977)                            │
+15:18:22 DEBUG A2S_GETCHALLENGE raw (17 bytes): FF FF FF FF 71 63 6F 6E 6E 65 63 74 00 B9 34│
+66 0D                                                                                       │
+15:18:22 DEBUG Sent challenge request to 136.243.171.222:27050                              │
+15:18:22 DEBUG S2C_CHALLENGE raw (39 bytes): FF FF FF FF 41 33 49 4F 5A AE B3 F4 FF 63 6F 6E│
+6E 03 00 00 00 00 00 16 04 EA 85 08 C0 40 01 01 30 30 30 30 30 30 00                        │
+15:18:22 DEBUG Received server_challenge=0xFFF4B3AE (-740434) from 136.243.171.222:27050    │
+15:18:22 DEBUG C2S_CONNECT raw (297 bytes): FF FF FF FF 6B 18 00 00 00 03 00 00 00 AE B3 F4 │
+FF B9 34 66 0D E7 CD B0                                                                     │
+15:18:22 DEBUG Sent connect packet to 136.243.171.222:27050                                 │
+15:18:22 DEBUG [w1] Dropping packet from 46.165.146.165:56782 during transfer (CHAN(seq=261,│
+ack=490, flags=CHAL, 52 bytes))                                                             │
+15:18:22 INFO  Handshake acceptance: received OOB:S2C_CONNECTION(0x42, 20 bytes) from       │
+136.243.171.222:27050                                                                       │
+15:18:22 DEBUG Connection accepted by 136.243.171.222:27050                                 │
+15:18:22 INFO  OOB handshake with 136.243.171.222:27050 succeeded via :55991                │
+15:18:22 DEBUG New SeqTranslator(out+491, in-491)                                           │
+15:18:22 INFO  Transfer complete: 46.165.146.165:56782 is now on hive-2                     │
+(136.243.171.222:27050)                                                                     │
+15:18:22 INFO  Transfer 46.165.146.165:56782 → hive-2 completed                             │
+15:18:22 DEBUG Relay task started for 46.165.146.165:56782 (backend 136.243.171.222:27050)  │
+15:18:22 DEBUG Backend → 46.165.146.165:56782: OOB:S2C_CONNECTION(0x42, 20 bytes)           │
+15:18:23 DEBUG Backend → 46.165.146.165:56782: OOB:S2C_CONNECTION(0x42, 20 bytes)     ││
+15:20:24 INFO  Reaping session 46.165.146.165:56782 → hive-2 (idle 61.8s, timeout 60.0s,    │
+connected 146.5s)                                                                           │
+15:20:24 INFO  Reaped 1 inactive session(s)                                                 │
+15:20:27 DEBUG Steam auth: hostname updated to "SEBRP - DEV [0/128]"
+
+- for the client it only says this after looking like the client is timing out
+Server connection timed out.
+Lost connection to server.
+
 ---
 
 ## Done
