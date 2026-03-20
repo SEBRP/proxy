@@ -1,6 +1,51 @@
 use super::seq::BitWriter;
 use super::types::*;
 
+/// Source Engine CRC16: CRC32 folded to 16 bits via XOR.
+/// Src: engine/net_chan.cpp CNetChan::BufferToShortChecksum
+fn crc16(data: &[u8]) -> u16 {
+    let crc = crc32fast::hash(data);
+    (crc ^ (crc >> 16)) as u16
+}
+
+/// Assemble a channel packet with the correct Source Engine header:
+///   [seq:4][ack:4][flags:1][checksum:2][relState:1][challenge:4?][payload]
+///
+/// The checksum covers everything after itself (relState onward).
+/// Src: engine/net_chan.cpp CNetChan::SendDatagram / ProcessPacketHeader
+fn build_channel_packet(
+    out_seq: u32,
+    in_ack: u32,
+    challenge: u32,
+    payload: &[u8],
+) -> Vec<u8> {
+    let has_challenge = challenge != 0;
+    let flags = if has_challenge {
+        PacketFlags::CHALLENGE.bits()
+    } else {
+        0x00
+    };
+
+    // Build the post-checksum portion first so we can compute the CRC.
+    let rel_state: u8 = 0; // no pending reliable data
+    let mut after_checksum = Vec::with_capacity(1 + 4 + payload.len());
+    after_checksum.push(rel_state);
+    if has_challenge {
+        after_checksum.extend_from_slice(&challenge.to_le_bytes());
+    }
+    after_checksum.extend_from_slice(payload);
+
+    let checksum = crc16(&after_checksum);
+
+    let mut packet = Vec::with_capacity(9 + 2 + after_checksum.len());
+    packet.extend_from_slice(&out_seq.to_le_bytes());
+    packet.extend_from_slice(&in_ack.to_le_bytes());
+    packet.push(flags);
+    packet.extend_from_slice(&checksum.to_le_bytes());
+    packet.extend_from_slice(&after_checksum);
+    packet
+}
+
 /// Resets the client to SIGNONSTATE_CONNECTED, triggering the loading
 /// screen so we can handshake with a new backend behind the scenes.
 ///
@@ -11,29 +56,13 @@ use super::types::*;
 /// Src: engine/baseclientstate.cpp CBaseClientState::SetSignonState
 ///      engine/net_chan.cpp CNetChan::ProcessPacketHeader (challenge)
 pub fn build_signon_reset(out_seq: u32, in_ack: u32, challenge: u32) -> Vec<u8> {
-    let mut packet = Vec::with_capacity(20);
-    packet.extend_from_slice(&out_seq.to_le_bytes());
-    packet.extend_from_slice(&in_ack.to_le_bytes());
-
-    let flags = if challenge != 0 {
-        PacketFlags::CHALLENGE.bits()
-    } else {
-        0x00
-    };
-    packet.push(flags);
-
-    if challenge != 0 {
-        packet.extend_from_slice(&challenge.to_le_bytes());
-    }
-
     let mut bits = BitWriter::new();
     bits.write_bits(NetMessage::SignonState as u32, NETMSG_TYPE_BITS);
     bits.write_bits(SignonState::Connected as u32, 8);
     // -1 tells the client to accept any server_count.
     bits.write_bits((-1i32) as u32, 32);
 
-    packet.extend_from_slice(&bits.finish());
-    packet
+    build_channel_packet(out_seq, in_ack, challenge, &bits.finish())
 }
 
 /// The backend cross-checks client_challenge between A2S_GETCHALLENGE
@@ -177,21 +206,6 @@ pub fn build_channel_disconnect(
     reason: &str,
     challenge: u32,
 ) -> Vec<u8> {
-    let mut packet = Vec::with_capacity(64);
-    packet.extend_from_slice(&out_seq.to_le_bytes());
-    packet.extend_from_slice(&in_ack.to_le_bytes());
-
-    let flags = if challenge != 0 {
-        PacketFlags::CHALLENGE.bits()
-    } else {
-        0x00
-    };
-    packet.push(flags);
-
-    if challenge != 0 {
-        packet.extend_from_slice(&challenge.to_le_bytes());
-    }
-
     let mut bits = BitWriter::new();
     bits.write_bits(NetMessage::Disconnect as u32, NETMSG_TYPE_BITS);
     for &b in reason.as_bytes() {
@@ -199,6 +213,5 @@ pub fn build_channel_disconnect(
     }
     bits.write_bits(0, 8);
 
-    packet.extend_from_slice(&bits.finish());
-    packet
+    build_channel_packet(out_seq, in_ack, challenge, &bits.finish())
 }

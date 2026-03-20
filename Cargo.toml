@@ -39,6 +39,7 @@ metrics-exporter-prometheus = { version = "0.18.1", default-features = false, fe
 steamworks = "0.12"
 
 multi-server-common = { git = "https://github.com/SEBRP/multi-server-common.git", branch = "main" }
+crc32fast = "1.5.0"
 
 [dev-dependencies]
 tempfile = "3"
