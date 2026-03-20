@@ -25,7 +25,8 @@ use crate::steam_auth::SteamAuthHandle;
 /// Prevents trivially spoofed C2S_CONNECT from triggering the reject popup.
 const OFFLINE_CHALLENGE_TTL: Duration = Duration::from_secs(30);
 
-type PendingChallenges = Arc<DashMap<IpAddr, (i32, Instant)>>;
+/// (server_challenge, client_challenge, issued_at)
+type PendingChallenges = Arc<DashMap<IpAddr, (i32, i32, Instant)>>;
 
 pub struct Proxy {
     config: Arc<ArcSwap<Config>>,
@@ -103,7 +104,7 @@ impl Proxy {
         join_set.spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
-                pc.retain(|_, (_, issued_at)| issued_at.elapsed() < OFFLINE_CHALLENGE_TTL);
+                pc.retain(|_, (_, _, issued_at)| issued_at.elapsed() < OFFLINE_CHALLENGE_TTL);
             }
         });
 
@@ -364,7 +365,7 @@ impl Proxy {
                 // challenge value (otherwise GMod silently drops it).
                 Packet::Oob(OobType::C2sConnect) => {
                     if let Some(entry) = pending_challenges.get(&src_addr.ip()) {
-                        let (server_challenge, issued_at) = *entry;
+                        let (server_challenge, client_challenge, issued_at) = *entry;
                         drop(entry);
                         if issued_at.elapsed() < OFFLINE_CHALLENGE_TTL {
                             if let Some(echoed) = extract_connect_challenge(data) {
@@ -374,8 +375,11 @@ impl Proxy {
                                     let msg = cfg.proxy.offline_message.as_deref().unwrap_or(
                                         "The server is currently offline. Please try again later.",
                                     );
+                                    // S2C_CONNREJECT validates against m_retryChallenge
+                                    // (the client_challenge), not m_nChallengeNr.
+                                    // Src: engine/baseclientstate.cpp ProcessConnectionlessPacket
                                     let reject =
-                                        build_oob_reject_with_challenge(server_challenge, msg);
+                                        build_oob_reject_with_challenge(client_challenge, msg);
                                     let _ = listener.send_to(&reject, src_addr).await;
                                     info!("Sent offline reject popup to {}", src_addr);
                                     metrics::counter!("connections_rejected_offline_total")
@@ -460,7 +464,7 @@ impl Proxy {
                 let server_challenge = (nanos as i32)
                     ^ (src_addr.port() as i32).wrapping_shl(16)
                     ^ client_challenge.wrapping_mul(0x5851F42D_u32 as i32);
-                pending_challenges.insert(src_addr.ip(), (server_challenge, Instant::now()));
+                pending_challenges.insert(src_addr.ip(), (server_challenge, client_challenge, Instant::now()));
                 let server_steam_id = steam_auth.as_ref().map_or(0u64, |sa| sa.steam_id());
                 let challenge_pkt =
                     build_s2c_challenge(server_challenge, client_challenge, server_steam_id);
