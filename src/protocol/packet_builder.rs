@@ -39,12 +39,14 @@ pub fn build_signon_reset(out_seq: u32, in_ack: u32, challenge: u32) -> Vec<u8> 
 /// The backend cross-checks client_challenge between A2S_GETCHALLENGE
 /// and C2S_CONNECT; a mismatch causes GameUI_ServerRejectBadChallenge.
 /// Src: engine/baseserver.cpp CBaseServer::ConnectClient
+///      engine/baseclientstate.cpp CBaseClientState::CheckForResend
 pub fn build_challenge_request(client_challenge: i32) -> Vec<u8> {
-    let mut pkt = Vec::with_capacity(18);
+    // A2S_GETCHALLENGE layout: OOB(4) + type(1) + client_challenge(4) + padding_string
+    let mut pkt = Vec::with_capacity(20);
     pkt.extend_from_slice(&OOB_HEADER);
     pkt.push(OobType::A2sGetChallenge as u8);
-    pkt.extend_from_slice(b"connect\0");
     pkt.extend_from_slice(&client_challenge.to_le_bytes());
+    pkt.extend_from_slice(b"0000000000\0");
     pkt
 }
 
@@ -106,10 +108,12 @@ pub fn build_s2c_challenge(server_challenge: i32, client_challenge: i32, steam_i
 }
 
 pub fn extract_getchallenge_client_challenge(data: &[u8]) -> Option<i32> {
-    if data.len() < 17 {
+    // A2S_GETCHALLENGE layout: OOB(4) + type(1) + client_challenge(4) + padding_string
+    // Src: engine/baseclientstate.cpp CBaseClientState::CheckForResend
+    if data.len() < 9 {
         return None;
     }
-    Some(i32::from_le_bytes(data[13..17].try_into().ok()?))
+    Some(i32::from_le_bytes(data[5..9].try_into().ok()?))
 }
 
 pub fn extract_connect_challenge(data: &[u8]) -> Option<i32> {
