@@ -16,48 +16,6 @@
 
 - **Stale auth ticket on long-lived sessions** — The cached `C2S_CONNECT` payload contains the Steam auth ticket from the original connection. Steam auth tickets have a limited lifetime. If a player has been connected for hours before a transfer, the replayed ticket may be rejected by the new backend's `BeginAuthSession()`. The proxy can't refresh it — only the client can generate a new one. This is a design limitation with no easy fix; worth monitoring in production for `S2C_REJECT` with auth-related reasons after transfers.
 
-### All Backends Offline rejection
-
-- error logs on the daemon when trying to connect without any backend server online
-15:06:21 DEBUG Steam auth: outgoing 6 bytes → 46.165.146.165:38731                          │
-15:06:22 DEBUG Steam handled OOB:A2S_PLAYER(0x55, 9 bytes) from 46.165.146.165:49126        │
-15:06:22 DEBUG Steam auth: outgoing 9 bytes → 46.165.146.165:49126                          │
-15:06:22 DEBUG Steam handled OOB:A2S_PLAYER(0x55, 9 bytes) from 46.165.146.165:49126        │
-15:06:22 DEBUG Steam auth: outgoing 6 bytes → 46.165.146.165:49126                          │
-15:06:22 WARN  Rejecting connection from 46.165.146.165:56782 — all servers offline         │
-15:06:22 DEBUG Issued offline challenge -327948516 to 46.165.146.165:56782                  │
-15:06:26 DEBUG 2 server(s) still offline                                                    │
-15:06:28 WARN  Rejecting connection from 46.165.146.165:56782 — all servers offline         │
-15:06:28 DEBUG Issued offline challenge -306764732 to 46.165.146.165:56782                  │
-15:06:30 DEBUG Steam handled OOB:A2S_PLAYER(0x55, 9 bytes) from 5.39.47.97:54121            │
-15:06:30 DEBUG Steam auth: outgoing 9 bytes → 5.39.47.97:54121                              │
-15:06:30 DEBUG Steam handled OOB:A2S_PLAYER(0x55, 9 bytes) from 5.39.47.97:54121            │
-15:06:30 DEBUG Steam auth: outgoing 6 bytes → 5.39.47.97:54121                              │
-15:06:34 WARN  Rejecting connection from 46.165.146.165:56782 — all servers offline         │
-15:06:34 DEBUG Issued offline challenge -301967894 to 46.165.146.165:56782                  │
-15:06:40 WARN  Rejecting connection from 46.165.146.165:56782 — all servers offline         │
-15:06:40 DEBUG Issued offline challenge -531575725 to 46.165.146.165:56782                  │
-15:06:42 DEBUG 2 server(s) still offline                                                    │
-15:06:46 WARN  Rejecting connection from 46.165.146.165:56782 — all servers offline         │
-15:06:46 DEBUG Issued offline challenge -498385010 to 46.165.146.165:56782                  │
-15:06:52 WARN  Rejecting connection from 46.165.146.165:56782 — all servers offline         │
-15:06:52 DEBUG Issued offline challenge -479203265 to 46.165.146.165:56782
-
-- error logs on the client
-Connecting to 136.243.171.222:27015...
-Server challenge did not have the correct challenge, ignoring.
-Retrying 136.243.171.222:27015...
-Server challenge did not have the correct challenge, ignoring.
-Retrying 136.243.171.222:27015...
-Server challenge did not have the correct challenge, ignoring.
-Retrying 136.243.171.222:27015...
-Server challenge did not have the correct challenge, ignoring.
-Retrying 136.243.171.222:27015...
-Server challenge did not have the correct challenge, ignoring.
-Retrying 136.243.171.222:27015...
-Server challenge did not have the correct challenge, ignoring.
-Disconnected: Connection failed after 6 retries.
-
 ### Transfer Player from one Server to another
 
 - when trying to transfer an player, these daemon logs show up

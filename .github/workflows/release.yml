@@ -57,42 +57,40 @@ jobs:
             sv-proxy-linux-x64.tar.gz
             config.toml
 
-  build_windows:
-    name: Build (Windows)
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Configure git credentials
-        run: git config --global url."https://x-access-token:${{ secrets.PRIVATE_TOKEN }}@github.com/".insteadOf "https://github.com/"
-
-      - name: Install stable toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Update multi-server-common
-        run: cargo update -p multi-server-common
-        env:
-          CARGO_NET_GIT_FETCH_WITH_CLI: true
-
-      - name: Build release
-        run: cargo build --release
-        env:
-          CARGO_NET_GIT_FETCH_WITH_CLI: true
-
-      # steamworks-sys copies steam_api64.dll into target/release/ at build time.
-      - name: Package release
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force dist
-          Copy-Item target/release/sv-proxy.exe dist/
-          Copy-Item target/release/steam_api64.dll dist/ -ErrorAction SilentlyContinue
-          Compress-Archive -Path dist/* -DestinationPath sv-proxy-windows-x64.zip
-
-      - name: Upload to release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          files: sv-proxy-windows-x64.zip
+  #build_windows:
+  #  name: Build (Windows)
+  #  runs-on: windows-latest
+  #  steps:
+  #    - uses: actions/checkout@v4
+  #
+  #    - name: Configure git credentials
+  #      run: git config --global url."https://x-access-token:${{ secrets.PRIVATE_TOKEN }}@github.com/".insteadOf "https://github.com/"
+  #
+  #    - name: Install stable toolchain
+  #      uses: dtolnay/rust-toolchain@stable
+  #
+  #    - name: Update multi-server-common
+  #      run: cargo update -p multi-server-common
+  #      env:
+  #        CARGO_NET_GIT_FETCH_WITH_CLI: true
+  #
+  #    - name: Build release
+  #      run: cargo build --release
+  #      env:
+  #        CARGO_NET_GIT_FETCH_WITH_CLI: true
+  #    # steamworks-sys copies steam_api64.dll into target/release/ at build time.
+  #    - name: Package release
+  #      shell: pwsh
+  #      run: |
+  #        New-Item -ItemType Directory -Force dist
+  #        Copy-Item target/release/sv-proxy.exe dist/
+  #        Copy-Item target/release/steam_api64.dll dist/ -ErrorAction SilentlyContinue
+  #        Compress-Archive -Path dist/* -DestinationPath sv-proxy-windows-x64.zip
+  #    - name: Upload to release
+  #      uses: softprops/action-gh-release@v2
+  #      with:
+  #        tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+  #        files: sv-proxy-windows-x64.zip
 
   build_docker:
     name: Build Docker Image
