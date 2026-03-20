@@ -411,9 +411,13 @@ impl App {
         let in_ack = session
             .last_client_seq
             .load(std::sync::atomic::Ordering::Relaxed);
+        let chal = session
+            .channel_challenge
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let backend_chal = session.seq_translator.lock().unwrap().backend_challenge;
 
-        let client_pkt = build_channel_disconnect(out_seq, in_ack, "Kicked by operator");
-        let backend_pkt = build_channel_disconnect(out_seq, 0, "Kicked by operator");
+        let client_pkt = build_channel_disconnect(out_seq, in_ack, "Kicked by operator", chal);
+        let backend_pkt = build_channel_disconnect(out_seq, 0, "Kicked by operator", backend_chal);
         let backend_socket = session.backend_socket.clone();
         let backend_addr = session.backend_addr;
         drop(session);

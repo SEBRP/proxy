@@ -87,6 +87,112 @@ fn translator_skips_oob() {
 }
 
 #[test]
+fn translator_challenge_swap_to_client() {
+    // Non-RELIABLE packet with CHALLENGE flag: challenge at byte 9..13
+    let old_chal: u32 = 0xAAAAAAAA;
+    let new_chal: u32 = 0xBBBBBBBB;
+    let t = SeqTranslator::new_with_challenge(100, 100, old_chal, new_chal);
+
+    let mut pkt = vec![0u8; 20];
+    write_seq(&mut pkt, 5);
+    write_ack(&mut pkt, 10);
+    pkt[8] = PacketFlags::CHALLENGE.bits(); // 0x20
+    pkt[9..13].copy_from_slice(&new_chal.to_le_bytes());
+    pkt[13] = 0x03; // payload (e.g. net_Tick)
+
+    t.translate_to_client(&mut pkt);
+
+    // seq should be offset
+    assert_eq!(read_seq(&pkt), 105);
+    // challenge should be swapped from backend → client
+    assert_eq!(u32::from_le_bytes(pkt[9..13].try_into().unwrap()), old_chal);
+    // payload untouched
+    assert_eq!(pkt[13], 0x03);
+}
+
+#[test]
+fn translator_challenge_swap_to_backend() {
+    let old_chal: u32 = 0xAAAAAAAA;
+    let new_chal: u32 = 0xBBBBBBBB;
+    let t = SeqTranslator::new_with_challenge(100, 100, old_chal, new_chal);
+
+    let mut pkt = vec![0u8; 20];
+    write_seq(&mut pkt, 500);
+    write_ack(&mut pkt, 200);
+    pkt[8] = PacketFlags::CHALLENGE.bits();
+    pkt[9..13].copy_from_slice(&old_chal.to_le_bytes());
+
+    t.translate_to_backend(&mut pkt);
+
+    // ack should be offset
+    assert_eq!(read_ack(&pkt), 100);
+    // challenge should be swapped from client → backend
+    assert_eq!(u32::from_le_bytes(pkt[9..13].try_into().unwrap()), new_chal);
+}
+
+#[test]
+fn translator_challenge_swap_with_choke() {
+    // CHOKE|CHALLENGE: choked_count at byte 9, challenge at byte 10..14
+    let old_chal: u32 = 0x12345678;
+    let new_chal: u32 = 0xDEADBEEF;
+    let t = SeqTranslator::new_with_challenge(0, 0, old_chal, new_chal);
+
+    let mut pkt = vec![0u8; 20];
+    write_seq(&mut pkt, 1);
+    write_ack(&mut pkt, 1);
+    pkt[8] = (PacketFlags::CHOKED | PacketFlags::CHALLENGE).bits();
+    pkt[9] = 0x02; // choked count
+    pkt[10..14].copy_from_slice(&new_chal.to_le_bytes());
+
+    t.translate_to_client(&mut pkt);
+
+    // challenge swapped, choked count preserved
+    assert_eq!(pkt[9], 0x02);
+    assert_eq!(u32::from_le_bytes(pkt[10..14].try_into().unwrap()), old_chal);
+}
+
+#[test]
+fn translator_no_swap_when_challenges_equal() {
+    let chal: u32 = 0xAAAAAAAA;
+    let t = SeqTranslator::new_with_challenge(100, 100, chal, chal);
+
+    let mut pkt = vec![0u8; 20];
+    write_seq(&mut pkt, 5);
+    write_ack(&mut pkt, 10);
+    pkt[8] = PacketFlags::CHALLENGE.bits();
+    pkt[9..13].copy_from_slice(&chal.to_le_bytes());
+
+    t.translate_to_client(&mut pkt);
+
+    // seq offset but challenge unchanged
+    assert_eq!(read_seq(&pkt), 105);
+    assert_eq!(u32::from_le_bytes(pkt[9..13].try_into().unwrap()), chal);
+}
+
+#[test]
+fn read_channel_challenge_simple() {
+    use sv_proxy::protocol::read_channel_challenge;
+    let mut pkt = vec![0u8; 20];
+    write_seq(&mut pkt, 1);
+    write_ack(&mut pkt, 1);
+    pkt[8] = PacketFlags::CHALLENGE.bits();
+    pkt[9..13].copy_from_slice(&0xCAFEBABEu32.to_le_bytes());
+
+    assert_eq!(read_channel_challenge(&pkt), Some(0xCAFEBABE));
+}
+
+#[test]
+fn read_channel_challenge_no_flag() {
+    use sv_proxy::protocol::read_channel_challenge;
+    let mut pkt = vec![0u8; 16];
+    write_seq(&mut pkt, 1);
+    write_ack(&mut pkt, 1);
+    pkt[8] = 0x00;
+
+    assert_eq!(read_channel_challenge(&pkt), None);
+}
+
+#[test]
 fn bit_writer_signon_reset() {
     let mut w = BitWriter::new();
     w.write_bits(NetMessage::SignonState as u32, NETMSG_TYPE_BITS);
@@ -106,13 +212,26 @@ fn bit_writer_signon_reset() {
 }
 
 #[test]
-fn signon_reset_packet() {
-    let pkt = build_signon_reset(1000, 999);
+fn signon_reset_packet_no_challenge() {
+    let pkt = build_signon_reset(1000, 999, 0);
     assert_eq!(pkt.len(), 15);
     assert_eq!(read_seq(&pkt), 1000);
     assert_eq!(read_ack(&pkt), 999);
     assert_eq!(pkt[8], 0x00);
     assert_eq!(pkt[9], 0x86);
+}
+
+#[test]
+fn signon_reset_packet_with_challenge() {
+    let pkt = build_signon_reset(1000, 999, 0xDEADBEEF);
+    assert_eq!(pkt.len(), 19); // 15 + 4 (challenge)
+    assert_eq!(read_seq(&pkt), 1000);
+    assert_eq!(read_ack(&pkt), 999);
+    assert_eq!(pkt[8], PacketFlags::CHALLENGE.bits());
+    // challenge bytes at 9..13
+    assert_eq!(u32::from_le_bytes(pkt[9..13].try_into().unwrap()), 0xDEADBEEF);
+    // payload starts at 13
+    assert_eq!(pkt[13], 0x86);
 }
 
 #[test]

@@ -184,8 +184,9 @@ async fn disconnect_backend_clients(
                 .load(Ordering::Relaxed)
                 .wrapping_add(1);
             let in_ack = session.last_client_seq.load(Ordering::Relaxed);
+            let chal = session.channel_challenge.load(Ordering::Relaxed);
 
-            let pkt = build_channel_disconnect(out_seq, in_ack, &reason);
+            let pkt = build_channel_disconnect(out_seq, in_ack, &reason, chal);
             let _ = listener.send_to(&pkt, *client_addr).await;
         }
 

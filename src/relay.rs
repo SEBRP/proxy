@@ -8,7 +8,7 @@ use tokio::task::JoinHandle;
 
 use crate::protocol::{
     MAX_PACKET_SIZE, Packet, SeqTranslator, build_channel_disconnect, classify, describe_packet,
-    hex_prefix, read_seq, sniff_disconnect,
+    hex_prefix, read_channel_challenge, read_seq, sniff_disconnect,
 };
 use crate::session::SessionStore;
 
@@ -24,6 +24,7 @@ pub fn spawn_backend_relay(
     sessions: SessionStore,
     last_backend_seq: Arc<AtomicU32>,
     translator: SeqTranslator,
+    channel_challenge: Arc<AtomicU32>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         tracing::debug!(
@@ -80,6 +81,23 @@ pub fn spawn_backend_relay(
                                 raw_seq.wrapping_add(translator.outgoing_offset),
                                 Ordering::Release,
                             );
+                            // Capture the netchannel challenge from the
+                            // first packet that carries one (CAS avoids
+                            // overwriting once set).
+                            if channel_challenge.load(Ordering::Relaxed) == 0 {
+                                if let Some(chal) = read_channel_challenge(pkt) {
+                                    if channel_challenge.compare_exchange(
+                                        0, chal,
+                                        Ordering::Release,
+                                        Ordering::Relaxed,
+                                    ).is_ok() {
+                                        tracing::info!(
+                                            "Captured channel challenge 0x{:08X} for {} (from backend {})",
+                                            chal, client_addr, expected_backend,
+                                        );
+                                    }
+                                }
+                            }
                         }
 
                         translator.translate_to_client(pkt);
@@ -113,10 +131,12 @@ pub fn spawn_backend_relay(
             // so neither side holds a ghost connection for sv_timeout.
             if !clean_exit && sessions.contains(&client_addr) {
                 let out_seq = last_backend_seq.load(Ordering::Relaxed).wrapping_add(1);
+                let chal = channel_challenge.load(Ordering::Relaxed);
                 let reason = "Connection to backend lost";
-                let pkt = build_channel_disconnect(out_seq, 0, reason);
-                let _ = listener.send_to(&pkt, client_addr).await;
-                let _ = backend_socket.send_to(&pkt, expected_backend).await;
+                let client_pkt = build_channel_disconnect(out_seq, 0, reason, chal);
+                let backend_pkt = build_channel_disconnect(out_seq, 0, reason, translator.backend_challenge);
+                let _ = listener.send_to(&client_pkt, client_addr).await;
+                let _ = backend_socket.send_to(&backend_pkt, expected_backend).await;
                 sessions.remove(&client_addr);
                 metrics::counter!("disconnects_total", "reason" => "relay_error").increment(1);
             }
@@ -137,10 +157,12 @@ pub fn spawn_backend_relay(
             metrics::counter!("relay_panics_total").increment(1);
             if sessions.contains(&client_addr) {
                 let out_seq = last_backend_seq.load(Ordering::Relaxed).wrapping_add(1);
+                let chal = channel_challenge.load(Ordering::Relaxed);
                 let reason = "Internal proxy error";
-                let pkt = build_channel_disconnect(out_seq, 0, reason);
-                let _ = listener.send_to(&pkt, client_addr).await;
-                let _ = backend_socket.send_to(&pkt, expected_backend).await;
+                let client_pkt = build_channel_disconnect(out_seq, 0, reason, chal);
+                let backend_pkt = build_channel_disconnect(out_seq, 0, reason, translator.backend_challenge);
+                let _ = listener.send_to(&client_pkt, client_addr).await;
+                let _ = backend_socket.send_to(&backend_pkt, expected_backend).await;
                 sessions.remove(&client_addr);
                 metrics::counter!("disconnects_total", "reason" => "relay_panic").increment(1);
             }

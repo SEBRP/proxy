@@ -487,6 +487,7 @@ impl Proxy {
             let local_port = backend_socket.local_addr()?.port();
 
             let last_backend_seq = Arc::new(AtomicU32::new(0));
+            let channel_challenge = Arc::new(AtomicU32::new(0));
             let relay_task = spawn_backend_relay(
                 backend_socket.clone(),
                 listener.clone(),
@@ -495,6 +496,7 @@ impl Proxy {
                 sessions.clone(),
                 last_backend_seq.clone(),
                 SeqTranslator::ZERO,
+                channel_challenge.clone(),
             );
 
             let session = Session::new(
@@ -504,6 +506,7 @@ impl Proxy {
                 backend_socket.clone(),
                 relay_task,
                 last_backend_seq,
+                channel_challenge,
             );
 
             let is_new = sessions.insert(session);

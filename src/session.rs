@@ -25,6 +25,10 @@ pub struct Session {
     pub cached_connect_payload: Arc<Mutex<Option<Vec<u8>>>>,
     pub seq_translator: Arc<Mutex<SeqTranslator>>,
     pub transferring: Arc<AtomicBool>,
+    /// The netchannel challenge the client expects.  Captured from the
+    /// first relayed channel packet with the CHALLENGE flag set.
+    /// Zero means "not yet captured".
+    pub channel_challenge: Arc<AtomicU32>,
 }
 
 impl Session {
@@ -35,6 +39,7 @@ impl Session {
         backend_socket: Arc<UdpSocket>,
         relay_task: JoinHandle<()>,
         last_backend_seq: Arc<AtomicU32>,
+        channel_challenge: Arc<AtomicU32>,
     ) -> Self {
         let now = Instant::now();
         Self {
@@ -50,6 +55,7 @@ impl Session {
             cached_connect_payload: Arc::new(Mutex::new(None)),
             seq_translator: Arc::new(Mutex::new(SeqTranslator::ZERO)),
             transferring: Arc::new(AtomicBool::new(false)),
+            channel_challenge,
         }
     }
 }
@@ -151,6 +157,13 @@ impl SessionStore {
         self.inner
             .get(client_addr)
             .map(|s| s.last_backend_seq.clone())
+    }
+
+    pub fn get_channel_challenge(&self, client_addr: &SocketAddr) -> u32 {
+        self.inner
+            .get(client_addr)
+            .map(|s| s.channel_challenge.load(Ordering::Relaxed))
+            .unwrap_or(0)
     }
 
     /// # Panics
