@@ -16,8 +16,12 @@ use super::types::{Packet, PacketFlags};
 ///      engine/net_chan.cpp CNetChan::ProcessPacketHeader (challenge check)
 #[derive(Debug, Clone, Copy)]
 pub struct SeqTranslator {
-    pub outgoing_offset: u32,
-    pub incoming_offset: u32,
+    /// Offset added to backend seq / subtracted from client ack.
+    /// This is the backend's sequence-number space shift.
+    pub backend_seq_offset: u32,
+    /// Offset added to backend ack / subtracted from client seq.
+    /// This is the client's sequence-number space shift.
+    pub client_seq_offset: u32,
     /// Challenge the client expects (from the original connection).
     pub client_challenge: u32,
     /// Challenge the current backend expects.
@@ -26,30 +30,21 @@ pub struct SeqTranslator {
 
 impl SeqTranslator {
     pub const ZERO: Self = Self {
-        outgoing_offset: 0,
-        incoming_offset: 0,
+        backend_seq_offset: 0,
+        client_seq_offset: 0,
         client_challenge: 0,
         backend_challenge: 0,
     };
 
-    pub fn new(outgoing_offset: u32, incoming_offset: u32) -> Self {
-        Self {
-            outgoing_offset,
-            incoming_offset,
-            client_challenge: 0,
-            backend_challenge: 0,
-        }
-    }
-
     pub fn new_with_challenge(
-        outgoing_offset: u32,
-        incoming_offset: u32,
+        backend_seq_offset: u32,
+        client_seq_offset: u32,
         client_challenge: u32,
         backend_challenge: u32,
     ) -> Self {
         Self {
-            outgoing_offset,
-            incoming_offset,
+            backend_seq_offset,
+            client_seq_offset,
             client_challenge,
             backend_challenge,
         }
@@ -57,8 +52,8 @@ impl SeqTranslator {
 
     #[inline]
     pub fn is_identity(&self) -> bool {
-        self.outgoing_offset == 0
-            && self.incoming_offset == 0
+        self.backend_seq_offset == 0
+            && self.client_seq_offset == 0
             && self.client_challenge == self.backend_challenge
     }
 
@@ -69,30 +64,38 @@ impl SeqTranslator {
             && self.backend_challenge != 0
     }
 
-    /// Backend→Client: offset seq, swap challenge (backend→client).
+    /// Backend→Client: seq+offset, ack+offset, swap challenge.
     #[inline]
     pub fn translate_to_client(&self, packet: &mut [u8]) {
         if !matches!(classify(packet), Packet::Channel) {
             return;
         }
-        if self.outgoing_offset != 0 {
+        if self.backend_seq_offset != 0 {
             let seq = read_seq(packet);
-            write_seq(packet, seq.wrapping_add(self.outgoing_offset));
+            write_seq(packet, seq.wrapping_add(self.backend_seq_offset));
+        }
+        if self.client_seq_offset != 0 {
+            let ack = read_ack(packet);
+            write_ack(packet, ack.wrapping_add(self.client_seq_offset));
         }
         if self.needs_challenge_swap() {
             swap_challenge(packet, self.backend_challenge, self.client_challenge);
         }
     }
 
-    /// Client→Backend: offset ack, swap challenge (client→backend).
+    /// Client→Backend: seq-offset, ack-offset, swap challenge.
     #[inline]
     pub fn translate_to_backend(&self, packet: &mut [u8]) {
         if !matches!(classify(packet), Packet::Channel) {
             return;
         }
-        if self.incoming_offset != 0 {
+        if self.client_seq_offset != 0 {
+            let seq = read_seq(packet);
+            write_seq(packet, seq.wrapping_sub(self.client_seq_offset));
+        }
+        if self.backend_seq_offset != 0 {
             let ack = read_ack(packet);
-            write_ack(packet, ack.wrapping_sub(self.incoming_offset));
+            write_ack(packet, ack.wrapping_sub(self.backend_seq_offset));
         }
         if self.needs_challenge_swap() {
             swap_challenge(packet, self.client_challenge, self.backend_challenge);
@@ -108,20 +111,19 @@ impl Default for SeqTranslator {
 
 impl fmt::Display for SeqTranslator {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "SeqTranslator(backend_seq+{}, client_seq+{}",
+            self.backend_seq_offset, self.client_seq_offset,
+        )?;
         if self.needs_challenge_swap() {
             write!(
                 f,
-                "SeqTranslator(out+{}, in-{}, chal 0x{:08X}→0x{:08X})",
-                self.outgoing_offset, self.incoming_offset,
+                ", chal 0x{:08X}→0x{:08X}",
                 self.client_challenge, self.backend_challenge,
-            )
-        } else {
-            write!(
-                f,
-                "SeqTranslator(out+{}, in-{})",
-                self.outgoing_offset, self.incoming_offset
-            )
+            )?;
         }
+        write!(f, ")")
     }
 }
 

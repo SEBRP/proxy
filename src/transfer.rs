@@ -245,15 +245,17 @@ impl TransferEngine {
             }
         };
 
-        // The injected reset consumed seq slot (last_backend_seq + 1).
-        // New backend starts from seq 1, so offset = last_backend_seq + 1.
-        let new_outgoing_offset = last_backend_seq.wrapping_add(1);
-        let new_incoming_offset = new_outgoing_offset;
+        // The signon reset consumed seq slot (last_backend_seq + 1).
+        // New backend starts from seq 1, so backend_seq_offset = last_backend_seq + 1.
+        // Client keeps its own seq counter (~last_client_seq), and the new
+        // backend expects client seq starting from 0, so client_seq_offset = last_client_seq.
+        let backend_seq_offset = last_backend_seq.wrapping_add(1);
+        let client_seq_offset = last_client_seq;
 
         let new_backend_challenge = new_server_challenge as u32;
         let new_translator = SeqTranslator::new_with_challenge(
-            new_outgoing_offset,
-            new_incoming_offset,
+            backend_seq_offset,
+            client_seq_offset,
             old_challenge,
             new_backend_challenge,
         );
