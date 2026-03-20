@@ -19,34 +19,36 @@
 ### Transfer Player from one Server to another
 
 - when trying to transfer an player, these daemon logs show up
-16:20:46 WARN  Challenge swap: expected 0xF5003376 at bit 72, found 0xF5054F76
-(flags=0x20, len=54)
-16:20:46 WARN  Challenge swap: expected 0xF5003376 at bit 72, found 0xF505A276
-(flags=0x20, len=55)
-16:20:46 WARN  Challenge swap: expected 0xF5003376 at bit 72, found 0xF50508A2
-(flags=0x20, len=55)
-16:20:46 WARN  Challenge swap: expected 0xF5003376 at bit 72, found 0xF505A30B
-(flags=0x20, len=52)
-16:20:46 WARN  Challenge swap: expected 0xF5003376 at bit 72, found 0xF5059D54
-(flags=0x20, len=52)
-16:20:46 WARN  Challenge swap: expected 0xF5003376 at bit 72, found 0xF5052D16
-(flags=0x20, len=52)
-16:20:46 WARN  Challenge swap: expected 0xF5003376 at bit 72, found 0xF50592F6
-(flags=0x20, len=52)
-16:20:46 WARN  Challenge swap: expected 0xF5003376 at bit 72, found 0xF505862B
-(flags=0x20, len=52)
-16:20:46 WARN  Challenge swap: expected 0xF5003376 at bit 72, found 0xF5050DB6
-(flags=0x20, len=52)
-16:20:46 WARN  Challenge swap: expected 0xF5003376 at bit 72, found 0xF505A4F8
-(flags=0x20, len=52)
-16:20:46 WARN  Challenge swap: expected 0xF5003376 at bit 72, found 0xF5051B18
-(flags=0x20, len=52)
-16:20:46 WARN  Challenge swap: expected 0xF5003376 at bit 72, found 0xF505D05B
-(flags=0x20, len=54)
-16:20:46 WARN  Challenge swap: expected 0xF5003376 at bit 72, found 0xF5059F6F
-(flags=0x20, len=54)
-16:20:46 WARN  Challenge swap: expected 0xF5003376 at bit 72, found 0xF505F040
-(flags=0x20, len=37)
+2026-03-20 17:43:50.290  INFO Transfer 46.165.141.17:62897 → gmod-dev-2 (136.243.171.222:27055)
+2026-03-20 17:43:50.290 DEBUG Snapshot: backend_seq=214, client_seq=141, challenge=0x014073E3
+2026-03-20 17:43:50.290 DEBUG Sent disconnect to old backend 136.243.171.222:27050
+2026-03-20 17:43:50.328 DEBUG [w0] Dropping packet from 46.165.141.17:62897 during transfer (CHAN(seq=142, ack=213, flags=CHAL, 52 bytes))
+2026-03-20 17:43:50.380 DEBUG [w0] Dropping packet from 46.165.141.17:62897 during transfer (CHAN(seq=143, ack=214, flags=CHAL, 52 bytes))
+2026-03-20 17:43:50.392  INFO Sent signon reset to 46.165.141.17:62897 (seq=215, 3x)
+2026-03-20 17:43:50.392 DEBUG Transfer handshake: payload len=292, payload[0..16]=18 00 00 00 03 00 00 00 05 18 F1 5A 5A 31 09 07, client_challenge=0x0709315A (118042970)
+2026-03-20 17:43:50.392 DEBUG A2S_GETCHALLENGE raw (20 bytes): FF FF FF FF 71 5A 31 09 07 30 30 30 30 30 30 30 30 30 30 00
+2026-03-20 17:43:50.392 DEBUG Sent challenge request to 136.243.171.222:27055
+2026-03-20 17:43:50.437 DEBUG S2C_CHALLENGE raw (39 bytes): FF FF FF FF 41 33 49 4F 5A 76 71 A4 40 5A 31 09 07 03 00 00 00 00 00 16 58 8B D7 1D C0 40 01 01 30 30 30 30 30 30 00
+2026-03-20 17:43:50.437 DEBUG Received server_challenge=0x40A47176 (1084518774) from 136.243.171.222:27055
+2026-03-20 17:43:50.437 DEBUG C2S_CONNECT raw (297 bytes): FF FF FF FF 6B 18 00 00 00 03 00 00 00 76 71 A4 40 5A 31 09 07 E7 CD B0
+2026-03-20 17:43:50.437 DEBUG Sent connect packet to 136.243.171.222:27055
+2026-03-20 17:43:50.485  INFO Handshake acceptance: received OOB:S2C_CONNECTION(0x42, 20 bytes) from 136.243.171.222:27055
+2026-03-20 17:43:50.485 DEBUG Connection accepted by 136.243.171.222:27055
+2026-03-20 17:43:50.485  INFO OOB handshake with 136.243.171.222:27055 succeeded via :51654 (challenge=0x40A47176)
+2026-03-20 17:43:50.485 DEBUG New SeqTranslator(out+215, in-215, chal 0x014073E3→0x40A47176)
+2026-03-20 17:43:50.485  INFO Transfer complete: 46.165.141.17:62897 is now on gmod-dev-2 (136.243.171.222:27055)
+2026-03-20 17:43:50.485  INFO Transfer 46.165.141.17:62897 → gmod-dev-2 completed
+2026-03-20 17:43:50.485 DEBUG Relay task started for 46.165.141.17:62897 (backend 136.243.171.222:27055)
+2026-03-20 17:43:50.489  WARN Challenge swap: expected 0x014073E3 at bit 72, found 0x05057791 (flags=0x20, len=52)
+2026-03-20 17:43:50.546  WARN Challenge swap: expected 0x014073E3 at bit 72, found 0x05051E6E (flags=0x20, len=52)
+2026-03-20 17:43:50.574 DEBUG Backend → 46.165.141.17:62897: OOB:S2C_CONNECTION(0x42, 20 bytes)
+2026-03-20 17:43:50.574  WARN Challenge swap: expected 0x40A47176 at bit 72, found 0x760053B5 (flags=0x20, len=16)
+2026-03-20 17:43:50.597  WARN Challenge swap: expected 0x014073E3 at bit 72, found 0x0505CB2E (flags=0x20, len=52)
+2026-03-20 17:43:50.649  WARN Challenge swap: expected 0x014073E3 at bit 72, found 0x0505BA7F (flags=0x20, len=52)
+2026-03-20 17:43:51.574 DEBUG Backend → 46.165.141.17:62897: OOB:S2C_CONNECTION(0x42, 20 bytes)
+2026-03-20 17:43:51.574  WARN Challenge swap: expected 0x40A47176 at bit 72, found 0x760053B5 (flags=0x20, len=16)
+2026-03-20 17:43:51.629  WARN Challenge swap: expected 0x014073E3 at bit 72, found 0x05055966 (flags=0x20, len=52)
+2026-03-20 17:43:51.738  WARN Challenge swap: expected 0x014073E3 at bit 72, found 0x050505E4 (flags=0x20, len=52)
 - for the client it only says this after looking like the client is timing out
 Server connection timed out.
 Lost connection to server.
@@ -55,6 +57,7 @@ Lost connection to server.
 
 ## Done
 
+- [x] **Rejection if no Backend Online** - If no backends are online when a client attempts to connect, the proxy immediately responds with an OOB challenge containing a custom "offline" reason code. The client shows "Server is currently offline" instead of hanging or showing a generic timeout.
 - [x] **Audit cleanup — remove unused deps** — Removed `thiserror` and `chrono` from Cargo.toml (never imported).
 - [x] **Audit cleanup — remove dead code** — Removed `build_oob_reject()` (only `_with_challenge` variant used), `SessionStore::transfer()` (incomplete version that didn't swap socket/relay/translator, only used in one test), and the test that called it.
 - [x] **Audit cleanup — simplify signatures** — Removed unused `_sessions` param from `spawn_steam_auth()`, removed redundant `steam_auth: Option<…>` param from `Proxy::new()` (always `None`, set via `set_steam_auth()` after construction).

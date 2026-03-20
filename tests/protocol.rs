@@ -242,7 +242,9 @@ fn challenge_request_format() {
         Packet::Oob(OobType::A2sGetChallenge)
     ));
     assert_eq!(oob_type(&pkt), Some(OobType::A2sGetChallenge));
-    assert_eq!(&pkt[5..13], b"connect\0");
+    // The challenge request layout is: OOB_HEADER (4) + type (1) + client_challenge (4) + padding (11)
+    // The padding string is "000000000\0" (11 bytes)
+    assert_eq!(&pkt[10..20], b"000000000\0");
 }
 
 #[test]
