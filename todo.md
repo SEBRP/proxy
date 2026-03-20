@@ -19,53 +19,34 @@
 ### Transfer Player from one Server to another
 
 - when trying to transfer an player, these daemon logs show up
-15:17:57 INFO  [w1] New client 46.165.146.165:56782 → backend hive-1 (136.243.171.222:27055)│
-via :54958                                                                                  │
-15:17:57 DEBUG Relay task started for 46.165.146.165:56782 (backend 136.243.171.222:27055)  │
-15:17:57 DEBUG Steam handled OOB:A2S_PLAYER(0x55, 9 bytes) from 46.165.146.165:51245        │
-15:17:57 DEBUG Steam auth: outgoing 6 bytes → 46.165.146.165:51245                          │
-15:17:57 DEBUG Backend → 46.165.146.165:56782: OOB:S2C_CHALLENGE(0x41, 39 bytes)            │
-15:17:57 DEBUG [w1] 46.165.146.165:56782 → backend: OOB:C2S_CONNECT(0x6B, 292 bytes)        │
-15:17:57 DEBUG Cached connect payload for 46.165.146.165:56782 (287 bytes)                  │
-15:17:57 DEBUG Injected password for 46.165.146.165:56782 → hive-1                          │
-15:17:58 DEBUG Backend → 46.165.146.165:56782: OOB:S2C_CONNECTION(0x42, 20 bytes)           │
-15:18:01 DEBUG Steam auth: hostname updated to "SEBRP - DEV [1/128]"                        │
-15:18:22 INFO  Transfer 46.165.146.165:56782 → hive-2 (136.243.171.222:27050)               │
-15:18:22 DEBUG Snapshot: backend_seq=490, client_seq=257                                    │
-15:18:22 DEBUG Sent disconnect to old backend 136.243.171.222:27055                         │
-15:18:22 DEBUG [w1] Dropping packet from 46.165.146.165:56782 during transfer (CHAN(seq=259,│
-ack=490, flags=CHOKE|CHAL, 56 bytes))                                                       │
-15:18:22 DEBUG [w1] Dropping packet from 46.165.146.165:56782 during transfer (CHAN(seq=260,ack=490, flags=CHAL, 52 bytes))                                                             │
-15:18:22 INFO  Sent signon reset to 46.165.146.165:56782 (seq=491, 3x)                      │
-15:18:22 DEBUG Transfer handshake: payload len=292, payload[0..16]=18 00 00 00 03 00 00 00  │
-10 D0 66 E3 B9 34 66 0D, client_challenge=0x0D6634B9 (224801977)                            │
-15:18:22 DEBUG A2S_GETCHALLENGE raw (17 bytes): FF FF FF FF 71 63 6F 6E 6E 65 63 74 00 B9 34│
-66 0D                                                                                       │
-15:18:22 DEBUG Sent challenge request to 136.243.171.222:27050                              │
-15:18:22 DEBUG S2C_CHALLENGE raw (39 bytes): FF FF FF FF 41 33 49 4F 5A AE B3 F4 FF 63 6F 6E│
-6E 03 00 00 00 00 00 16 04 EA 85 08 C0 40 01 01 30 30 30 30 30 30 00                        │
-15:18:22 DEBUG Received server_challenge=0xFFF4B3AE (-740434) from 136.243.171.222:27050    │
-15:18:22 DEBUG C2S_CONNECT raw (297 bytes): FF FF FF FF 6B 18 00 00 00 03 00 00 00 AE B3 F4 │
-FF B9 34 66 0D E7 CD B0                                                                     │
-15:18:22 DEBUG Sent connect packet to 136.243.171.222:27050                                 │
-15:18:22 DEBUG [w1] Dropping packet from 46.165.146.165:56782 during transfer (CHAN(seq=261,│
-ack=490, flags=CHAL, 52 bytes))                                                             │
-15:18:22 INFO  Handshake acceptance: received OOB:S2C_CONNECTION(0x42, 20 bytes) from       │
-136.243.171.222:27050                                                                       │
-15:18:22 DEBUG Connection accepted by 136.243.171.222:27050                                 │
-15:18:22 INFO  OOB handshake with 136.243.171.222:27050 succeeded via :55991                │
-15:18:22 DEBUG New SeqTranslator(out+491, in-491)                                           │
-15:18:22 INFO  Transfer complete: 46.165.146.165:56782 is now on hive-2                     │
-(136.243.171.222:27050)                                                                     │
-15:18:22 INFO  Transfer 46.165.146.165:56782 → hive-2 completed                             │
-15:18:22 DEBUG Relay task started for 46.165.146.165:56782 (backend 136.243.171.222:27050)  │
-15:18:22 DEBUG Backend → 46.165.146.165:56782: OOB:S2C_CONNECTION(0x42, 20 bytes)           │
-15:18:23 DEBUG Backend → 46.165.146.165:56782: OOB:S2C_CONNECTION(0x42, 20 bytes)     ││
-15:20:24 INFO  Reaping session 46.165.146.165:56782 → hive-2 (idle 61.8s, timeout 60.0s,    │
-connected 146.5s)                                                                           │
-15:20:24 INFO  Reaped 1 inactive session(s)                                                 │
-15:20:27 DEBUG Steam auth: hostname updated to "SEBRP - DEV [0/128]"
-
+16:20:46 WARN  Challenge swap: expected 0xF5003376 at bit 72, found 0xF5054F76
+(flags=0x20, len=54)
+16:20:46 WARN  Challenge swap: expected 0xF5003376 at bit 72, found 0xF505A276
+(flags=0x20, len=55)
+16:20:46 WARN  Challenge swap: expected 0xF5003376 at bit 72, found 0xF50508A2
+(flags=0x20, len=55)
+16:20:46 WARN  Challenge swap: expected 0xF5003376 at bit 72, found 0xF505A30B
+(flags=0x20, len=52)
+16:20:46 WARN  Challenge swap: expected 0xF5003376 at bit 72, found 0xF5059D54
+(flags=0x20, len=52)
+16:20:46 WARN  Challenge swap: expected 0xF5003376 at bit 72, found 0xF5052D16
+(flags=0x20, len=52)
+16:20:46 WARN  Challenge swap: expected 0xF5003376 at bit 72, found 0xF50592F6
+(flags=0x20, len=52)
+16:20:46 WARN  Challenge swap: expected 0xF5003376 at bit 72, found 0xF505862B
+(flags=0x20, len=52)
+16:20:46 WARN  Challenge swap: expected 0xF5003376 at bit 72, found 0xF5050DB6
+(flags=0x20, len=52)
+16:20:46 WARN  Challenge swap: expected 0xF5003376 at bit 72, found 0xF505A4F8
+(flags=0x20, len=52)
+16:20:46 WARN  Challenge swap: expected 0xF5003376 at bit 72, found 0xF5051B18
+(flags=0x20, len=52)
+16:20:46 WARN  Challenge swap: expected 0xF5003376 at bit 72, found 0xF505D05B
+(flags=0x20, len=54)
+16:20:46 WARN  Challenge swap: expected 0xF5003376 at bit 72, found 0xF5059F6F
+(flags=0x20, len=54)
+16:20:46 WARN  Challenge swap: expected 0xF5003376 at bit 72, found 0xF505F040
+(flags=0x20, len=37)
 - for the client it only says this after looking like the client is timing out
 Server connection timed out.
 Lost connection to server.
