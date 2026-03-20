@@ -111,8 +111,17 @@ pub fn spawn_health_checker(
                         } else {
                             still_offline_count += 1;
                         }
-                    } else if prev == ServerStatus::Online || prev == ServerStatus::Unknown {
+                    } else if prev == ServerStatus::Online {
                         health_map.insert(server.name.clone(), ServerStatus::Reconnecting);
+                        tracing::info!(
+                            "Backend '{}' ({}) heartbeat failed ({}/{})",
+                            server.name,
+                            server.address,
+                            count,
+                            max_failures
+                        );
+                    } else if prev == ServerStatus::Unknown {
+                        health_map.insert(server.name.clone(), ServerStatus::Offline);
                         tracing::info!(
                             "Backend '{}' ({}) heartbeat failed ({}/{})",
                             server.name,
