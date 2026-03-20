@@ -3,12 +3,28 @@ use super::types::*;
 
 /// Resets the client to SIGNONSTATE_CONNECTED, triggering the loading
 /// screen so we can handshake with a new backend behind the scenes.
+///
+/// When `challenge != 0`, the CHALLENGE flag is set and the 4-byte
+/// challenge value is included so the client doesn't silently drop the
+/// packet.
+///
 /// Src: engine/baseclientstate.cpp CBaseClientState::SetSignonState
-pub fn build_signon_reset(out_seq: u32, in_ack: u32) -> Vec<u8> {
-    let mut packet = Vec::with_capacity(16);
+///      engine/net_chan.cpp CNetChan::ProcessPacketHeader (challenge)
+pub fn build_signon_reset(out_seq: u32, in_ack: u32, challenge: u32) -> Vec<u8> {
+    let mut packet = Vec::with_capacity(20);
     packet.extend_from_slice(&out_seq.to_le_bytes());
     packet.extend_from_slice(&in_ack.to_le_bytes());
-    packet.push(0x00);
+
+    let flags = if challenge != 0 {
+        PacketFlags::CHALLENGE.bits()
+    } else {
+        0x00
+    };
+    packet.push(flags);
+
+    if challenge != 0 {
+        packet.extend_from_slice(&challenge.to_le_bytes());
+    }
 
     let mut bits = BitWriter::new();
     bits.write_bits(NetMessage::SignonState as u32, NETMSG_TYPE_BITS);
@@ -151,11 +167,26 @@ pub fn build_a2s_info_response(
     pkt
 }
 
-pub fn build_channel_disconnect(out_seq: u32, in_ack: u32, reason: &str) -> Vec<u8> {
+pub fn build_channel_disconnect(
+    out_seq: u32,
+    in_ack: u32,
+    reason: &str,
+    challenge: u32,
+) -> Vec<u8> {
     let mut packet = Vec::with_capacity(64);
     packet.extend_from_slice(&out_seq.to_le_bytes());
     packet.extend_from_slice(&in_ack.to_le_bytes());
-    packet.push(0x00);
+
+    let flags = if challenge != 0 {
+        PacketFlags::CHALLENGE.bits()
+    } else {
+        0x00
+    };
+    packet.push(flags);
+
+    if challenge != 0 {
+        packet.extend_from_slice(&challenge.to_le_bytes());
+    }
 
     let mut bits = BitWriter::new();
     bits.write_bits(NetMessage::Disconnect as u32, NETMSG_TYPE_BITS);

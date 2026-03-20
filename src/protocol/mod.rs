@@ -14,7 +14,7 @@ pub use packet_builder::{
     build_connect_with_challenge, build_oob_reject_with_challenge, build_s2c_challenge,
     build_signon_reset, extract_connect_challenge, extract_getchallenge_client_challenge,
 };
-pub use seq::{BitWriter, SeqTranslator};
+pub use seq::{BitWriter, SeqTranslator, read_channel_challenge};
 pub use types::{
     CONNECT_CHALLENGE_OFFSET, CONNECT_STRINGS_OFFSET, EDF_PORT, MAX_PACKET_SIZE, NETMSG_TYPE_BITS,
     NetMessage, OOB_HEADER, OobType, Packet, PacketFlags, S2C_MAGICVERSION, SPLIT_HEADER,

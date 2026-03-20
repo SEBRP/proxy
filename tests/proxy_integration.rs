@@ -1363,7 +1363,7 @@ async fn graceful_shutdown_disconnects_clients() {
                 .last_client_seq
                 .load(std::sync::atomic::Ordering::Relaxed);
 
-            let pkt = build_channel_disconnect(out_seq, in_ack, reason);
+            let pkt = build_channel_disconnect(out_seq, in_ack, reason, 0);
             let _ = listener.send_to(&pkt, *client_addr).await;
         }
         sessions.remove(client_addr);

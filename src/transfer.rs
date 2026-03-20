@@ -111,19 +111,27 @@ impl TransferEngine {
         // screen, causing a timeout.
         self.sessions.abort_relay(&client_addr);
 
-        let (last_backend_seq, last_client_seq) = {
+        let (last_backend_seq, last_client_seq, old_challenge) = {
             let session = self
                 .sessions
                 .get_session(&client_addr)
                 .context("Session not found for client (after relay abort)")?;
             let backend_seq = session.last_backend_seq.load(Ordering::Acquire);
             let client_seq = session.last_client_seq.load(Ordering::Acquire);
-            (backend_seq, client_seq)
+            let chal = session.channel_challenge.load(Ordering::Acquire);
+            (backend_seq, client_seq, chal)
         };
 
+        if old_challenge == 0 {
+            warn!(
+                "Channel challenge not yet captured for {} — signon reset will have no challenge flag. \
+                 Client may drop it if it expects PACKET_FLAG_CHALLENGE.",
+                client_addr
+            );
+        }
         debug!(
-            "Snapshot: backend_seq={}, client_seq={}",
-            last_backend_seq, last_client_seq
+            "Snapshot: backend_seq={}, client_seq={}, challenge=0x{:08X}",
+            last_backend_seq, last_client_seq, old_challenge
         );
 
         // Gracefully disconnect from the old backend so it frees the
@@ -135,6 +143,7 @@ impl TransferEngine {
                 last_backend_seq.wrapping_add(1),
                 0,
                 "Player transferred to another server",
+                old_challenge,
             );
             if let Err(e) = old_socket.send_to(&disconnect_pkt, old_addr).await {
                 warn!(
@@ -149,7 +158,7 @@ impl TransferEngine {
         // Send multiple copies to tolerate UDP loss.
         // CNetChan deduplicates by sequence number so repeats are harmless.
         let reset_seq = last_backend_seq.wrapping_add(1);
-        let reset_pkt = build_signon_reset(reset_seq, last_client_seq);
+        let reset_pkt = build_signon_reset(reset_seq, last_client_seq, old_challenge);
 
         for i in 0..SIGNON_RESET_COPIES {
             self.listener
@@ -174,75 +183,90 @@ impl TransferEngine {
         );
         let new_port = new_socket.local_addr()?.port();
 
-        if let Some(ref connect_payload) = cached_connect {
-            // Inject target backend's password if configured.
-            let pw_modified;
-            let handshake_payload = if let Some(ref pw) = target_password {
-                pw_modified = replace_connect_password(connect_payload, pw);
-                pw_modified.as_ref().unwrap_or(connect_payload)
-            } else {
-                connect_payload
-            };
-            match self
-                .oob_handshake(&new_socket, new_backend_addr, handshake_payload)
-                .await
-            {
-                Ok(()) => {
-                    info!(
-                        "OOB handshake with {} succeeded via :{}",
-                        new_backend_addr, new_port
-                    );
-                }
-                Err(e) => {
-                    // Can't roll back: the signon reset already moved the
-                    // client past the point of no return and the old relay
-                    // is aborted.
-                    let reason = format!("Transfer failed: {}", e);
-                    error!("OOB handshake failed: {:#}. Disconnecting client.", e);
+        let connect_payload = match cached_connect {
+            Some(ref p) => p,
+            None => {
+                warn!(
+                    "No cached connect payload for {} — disconnecting (cannot handshake without auth ticket)",
+                    client_addr
+                );
+                metrics::counter!("transfers_total", "result" => "failed", "target" => new_backend_name.clone()).increment(1);
+                metrics::histogram!("transfer_duration_seconds", "target" => new_backend_name.clone())
+                    .record(start.elapsed().as_secs_f64());
+                let reason = "Transfer failed: no cached auth ticket";
+                let disconnect_pkt =
+                    build_channel_disconnect(reset_seq.wrapping_add(1), last_client_seq, reason, old_challenge);
+                let _ = self.listener.send_to(&disconnect_pkt, client_addr).await;
 
-                    metrics::counter!("transfers_total", "result" => "failed", "target" => new_backend_name.clone()).increment(1);
-                    metrics::histogram!("transfer_duration_seconds", "target" => new_backend_name.clone()).record(start.elapsed().as_secs_f64());
-
-                    let disconnect_seq = reset_seq.wrapping_add(1);
-                    let disconnect_pkt =
-                        build_channel_disconnect(disconnect_seq, last_client_seq, &reason);
-                    let _ = self.listener.send_to(&disconnect_pkt, client_addr).await;
-
-                    self.sessions.remove(&client_addr);
-                    bail!("Transfer failed: OOB handshake with new backend: {:#}", e);
-                }
+                self.sessions.remove(&client_addr);
+                bail!(
+                    "Transfer failed: no cached connect payload for {}",
+                    client_addr
+                );
             }
-        } else {
-            warn!(
-                "No cached connect payload for {} — disconnecting (cannot handshake without auth ticket)",
-                client_addr
-            );
-            metrics::counter!("transfers_total", "result" => "failed", "target" => new_backend_name.clone()).increment(1);
-            metrics::histogram!("transfer_duration_seconds", "target" => new_backend_name.clone())
-                .record(start.elapsed().as_secs_f64());
-            let reason = "Transfer failed: no cached auth ticket";
-            let disconnect_pkt =
-                build_channel_disconnect(reset_seq.wrapping_add(1), last_client_seq, reason);
-            let _ = self.listener.send_to(&disconnect_pkt, client_addr).await;
+        };
 
-            self.sessions.remove(&client_addr);
-            bail!(
-                "Transfer failed: no cached connect payload for {}",
-                client_addr
-            );
-        }
+        // Inject target backend's password if configured.
+        let pw_modified;
+        let handshake_payload = if let Some(ref pw) = target_password {
+            pw_modified = replace_connect_password(connect_payload, pw);
+            pw_modified.as_ref().unwrap_or(connect_payload)
+        } else {
+            connect_payload
+        };
+        let new_server_challenge = match self
+            .oob_handshake(&new_socket, new_backend_addr, handshake_payload)
+            .await
+        {
+            Ok(c) => {
+                info!(
+                    "OOB handshake with {} succeeded via :{} (challenge=0x{:08X})",
+                    new_backend_addr, new_port, c as u32
+                );
+                c
+            }
+            Err(e) => {
+                // Can't roll back: the signon reset already moved the
+                // client past the point of no return and the old relay
+                // is aborted.
+                let reason = format!("Transfer failed: {}", e);
+                error!("OOB handshake failed: {:#}. Disconnecting client.", e);
+
+                metrics::counter!("transfers_total", "result" => "failed", "target" => new_backend_name.clone()).increment(1);
+                metrics::histogram!("transfer_duration_seconds", "target" => new_backend_name.clone()).record(start.elapsed().as_secs_f64());
+
+                let disconnect_seq = reset_seq.wrapping_add(1);
+                let disconnect_pkt =
+                    build_channel_disconnect(disconnect_seq, last_client_seq, &reason, old_challenge);
+                let _ = self.listener.send_to(&disconnect_pkt, client_addr).await;
+
+                self.sessions.remove(&client_addr);
+                bail!("Transfer failed: OOB handshake with new backend: {:#}", e);
+            }
+        };
 
         // The injected reset consumed seq slot (last_backend_seq + 1).
         // New backend starts from seq 1, so offset = last_backend_seq + 1.
         let new_outgoing_offset = last_backend_seq.wrapping_add(1);
         let new_incoming_offset = new_outgoing_offset;
 
-        let new_translator = SeqTranslator::new(new_outgoing_offset, new_incoming_offset);
+        let new_backend_challenge = new_server_challenge as u32;
+        let new_translator = SeqTranslator::new_with_challenge(
+            new_outgoing_offset,
+            new_incoming_offset,
+            old_challenge,
+            new_backend_challenge,
+        );
         debug!("New {}", new_translator);
 
-        let last_backend_seq_atomic = match self.sessions.get_last_backend_seq_atomic(&client_addr)
+        let (last_backend_seq_atomic, channel_challenge_arc) = match self
+            .sessions
+            .get_session(&client_addr)
         {
-            Some(a) => a,
+            Some(session) => (
+                session.last_backend_seq.clone(),
+                session.channel_challenge.clone(),
+            ),
             None => {
                 // Client disconnected while the OOB handshake was in
                 // progress.  The new backend accepted us, so send it a
@@ -251,7 +275,7 @@ impl TransferEngine {
                     "Session disappeared during transfer — client likely disconnected mid-handshake"
                 );
                 let disconnect_pkt =
-                    build_channel_disconnect(1, 0, "Client disconnected during transfer");
+                    build_channel_disconnect(1, 0, "Client disconnected during transfer", new_backend_challenge);
                 let _ = new_socket.send_to(&disconnect_pkt, new_backend_addr).await;
                 metrics::counter!("transfers_total", "result" => "client_gone", "target" => new_backend_name.clone()).increment(1);
                 bail!("Session disappeared during transfer for {}", client_addr);
@@ -266,6 +290,7 @@ impl TransferEngine {
             self.sessions.clone(),
             last_backend_seq_atomic,
             new_translator,
+            channel_challenge_arc,
         );
 
         self.sessions.complete_transfer(
@@ -289,12 +314,15 @@ impl TransferEngine {
         Ok(())
     }
 
+    /// Perform the OOB challenge/connect handshake with a backend.
+    /// Returns the `server_challenge` — this is used as the new
+    /// backend's netchannel challenge (`CNetChan::m_ChallengeNr`).
     async fn oob_handshake(
         &self,
         socket: &UdpSocket,
         backend_addr: SocketAddr,
         cached_connect_payload: &[u8],
-    ) -> Result<()> {
+    ) -> Result<i32> {
         let mut buf = [0u8; OOB_BUF_SIZE];
 
         // Backend cross-checks client_challenge between A2S_GETCHALLENGE
@@ -433,6 +461,6 @@ impl TransferEngine {
         .context("Error during connection acceptance")?;
 
         debug!("Connection accepted by {}", backend_addr);
-        Ok(())
+        Ok(challenge)
     }
 }
