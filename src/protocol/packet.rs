@@ -75,8 +75,8 @@ pub fn sniff_disconnect(data: &[u8]) -> bool {
     if flags.contains(PacketFlags::RELIABLE) {
         return false;
     }
-    // CHOKED and CHALLENGE flags prepend extra bytes before the payload.
-    let mut payload_start: usize = 9;
+    // Header after flags: checksum(2) + relState(1) + [choked(1)] + [challenge(4)]
+    let mut payload_start: usize = 9 + 2 + 1; // flags + checksum + relState
     if flags.contains(PacketFlags::CHOKED) {
         payload_start += 1;
     }

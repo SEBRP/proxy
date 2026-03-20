@@ -128,8 +128,7 @@ impl fmt::Display for SeqTranslator {
 // ── Challenge swap ──────────────────────────────────────────────────
 
 /// Find the challenge in a channel packet and replace `expected` with
-/// `replacement`.  Works for both RELIABLE and non-RELIABLE packets by
-/// locating the challenge at the correct bit offset.
+/// `replacement`.
 ///
 /// Src: engine/net_chan.cpp CNetChan::ProcessPacketHeader
 fn swap_challenge(packet: &mut [u8], expected: u32, replacement: u32) {
@@ -141,14 +140,14 @@ fn swap_challenge(packet: &mut [u8], expected: u32, replacement: u32) {
         return;
     }
 
-    if let Some(bit_off) = find_challenge_bit_offset(packet) {
-        let current = read_bits_u32(packet, bit_off);
+    if let Some(off) = find_challenge_byte_offset(packet) {
+        let current = read_u32_le(packet, off);
         if current == expected {
-            write_bits_u32(packet, bit_off, replacement);
+            write_u32_le(packet, off, replacement);
         } else {
             tracing::warn!(
-                "Challenge swap: expected 0x{:08X} at bit {}, found 0x{:08X} (flags=0x{:02X}, len={})",
-                expected, bit_off, current, flags.bits(), packet.len(),
+                "Challenge swap: expected 0x{:08X} at byte {}, found 0x{:08X} (flags=0x{:02X}, len={})",
+                expected, off, current, flags.bits(), packet.len(),
             );
         }
     } else {
@@ -159,187 +158,63 @@ fn swap_challenge(packet: &mut [u8], expected: u32, replacement: u32) {
     }
 }
 
-/// Locate the bit offset of the 4-byte challenge value inside a channel
-/// packet.  Returns `None` if the packet is too short or corrupt.
+/// Locate the byte offset of the 4-byte challenge value inside a
+/// channel packet.  Returns `None` if the packet is too short.
 ///
-/// Packet layout after [seq:4][ack:4][flags:1] = 72 bits:
-///   if RELIABLE:  2×(1-bit present + subchannel data if present)
-///   if CHOKED:    8-bit choked count
-///   if CHALLENGE: 32-bit challenge  ← we want this offset
-///
-/// For non-RELIABLE packets the positions are byte-aligned (trivial).
-/// For RELIABLE packets the subchannel data is bit-oriented, so we
-/// parse just enough to skip past it.
+/// Header layout (Source Engine multiplayer):
+///   [seq:4][ack:4][flags:1][checksum:2][relState:1][choked:1?][challenge:4?]
 ///
 /// Src: engine/net_chan.cpp CNetChan::ProcessPacketHeader
-///      engine/net_chan.cpp CNetChan::ReadSubChannelData
-fn find_challenge_bit_offset(packet: &[u8]) -> Option<usize> {
+fn find_challenge_byte_offset(packet: &[u8]) -> Option<usize> {
     let flags = PacketFlags::from_bits_truncate(packet[8]);
     if !flags.contains(PacketFlags::CHALLENGE) {
         return None;
     }
 
-    // Start after [seq:4][ack:4][flags:1] = byte 9, bit 72
-    let mut bit_pos: usize = 72;
-
-    if flags.contains(PacketFlags::RELIABLE) {
-        let mut reader = BitReader::new(packet, bit_pos);
-        // MAX_STREAMS = 2 (FRAG_NORMAL_STREAM, FRAG_FILE_STREAM)
-        for stream in 0..2u32 {
-            let has_data = reader.read_bit()?;
-            if has_data != 0 {
-                reader.read_bit()?; // reliable state toggle
-                // ReadSubChannelData fields:
-                // startFragment: MAX_FILE_SIZE_BITS - FRAGMENT_BITS = 26 - 8 = 18
-                let start_fragment = reader.read_bits(18)?;
-                // numFragments: 3 bits
-                let num_fragments = reader.read_bits(3)?;
-
-                if start_fragment == 0 {
-                    if stream == 0 {
-                        // FRAG_NORMAL_STREAM: isCompressed(1) + uncompressedSize(26)
-                        reader.read_bit()?;
-                        reader.read_bits(26)?;
-                    } else {
-                        // FRAG_FILE_STREAM: transferID(32) + filename(NUL string)
-                        reader.read_bits(32)?;
-                        reader.read_string()?;
-                        // optional compression: if next bit is 1, read 26 more
-                        if reader.read_bit()? != 0 {
-                            reader.read_bits(26)?;
-                        }
-                    }
-                }
-
-                // Skip fragment payload: numFragments * FRAGMENT_SIZE(256) * 8 bits
-                let payload_bits = (num_fragments as usize) * 256 * 8;
-                reader.skip(payload_bits)?;
-            }
-        }
-        bit_pos = reader.pos();
-    }
+    // seq(4) + ack(4) + flags(1) + checksum(2) + relState(1) = 12
+    let mut off: usize = 12;
 
     if flags.contains(PacketFlags::CHOKED) {
-        bit_pos += 8; // choked count
+        off += 1;
     }
 
-    // Verify we have room for 32 challenge bits
-    if bit_pos + 32 > packet.len() * 8 {
+    if off + 4 > packet.len() {
         return None;
     }
 
-    Some(bit_pos)
+    Some(off)
 }
 
 /// Read the channel challenge from a packet.  Returns `None` if the
 /// packet has no CHALLENGE flag or is too short.
 pub fn read_channel_challenge(packet: &[u8]) -> Option<u32> {
-    if packet.len() < 10 || !matches!(classify(packet), Packet::Channel) {
+    if packet.len() < 16 || !matches!(classify(packet), Packet::Channel) {
         return None;
     }
     let flags = PacketFlags::from_bits_truncate(packet[8]);
     if !flags.contains(PacketFlags::CHALLENGE) {
         return None;
     }
-    let bit_off = find_challenge_bit_offset(packet)?;
-    Some(read_bits_u32(packet, bit_off))
+    let off = find_challenge_byte_offset(packet)?;
+    Some(read_u32_le(packet, off))
 }
 
-// ── Bit-level helpers (LSB-first, matching Source Engine) ────────────
+// ── Byte-level helpers ──────────────────────────────────────────────
 
-/// Read 32 bits at an arbitrary bit offset (LSB-first).
+/// Read a little-endian u32 at a byte offset.
 #[inline]
-fn read_bits_u32(data: &[u8], bit_offset: usize) -> u32 {
-    let mut value: u32 = 0;
-    for i in 0..32 {
-        let byte_idx = (bit_offset + i) / 8;
-        let bit_idx = (bit_offset + i) % 8;
-        if byte_idx < data.len() && data[byte_idx] & (1 << bit_idx) != 0 {
-            value |= 1 << i;
-        }
-    }
-    value
+fn read_u32_le(data: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(
+        data[offset..offset + 4]
+            .try_into()
+            .expect("slice too short for u32"),
+    )
 }
 
-/// Write 32 bits at an arbitrary bit offset (LSB-first).
+/// Write a little-endian u32 at a byte offset.
 #[inline]
-fn write_bits_u32(data: &mut [u8], bit_offset: usize, value: u32) {
-    for i in 0..32 {
-        let byte_idx = (bit_offset + i) / 8;
-        let bit_idx = (bit_offset + i) % 8;
-        if byte_idx < data.len() {
-            if value & (1 << i) != 0 {
-                data[byte_idx] |= 1 << bit_idx;
-            } else {
-                data[byte_idx] &= !(1 << bit_idx);
-            }
-        }
-    }
-}
-
-/// Minimal bit reader for parsing Source Engine packet headers.
-/// Reads LSB-first, matching `CBitRead` / `bf_read` in the SDK.
-struct BitReader<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8], start_bit: usize) -> Self {
-        Self {
-            data,
-            pos: start_bit,
-        }
-    }
-
-    fn pos(&self) -> usize {
-        self.pos
-    }
-
-    fn read_bit(&mut self) -> Option<u32> {
-        let byte_idx = self.pos / 8;
-        if byte_idx >= self.data.len() {
-            return None;
-        }
-        let bit_idx = self.pos % 8;
-        let val = (self.data[byte_idx] >> bit_idx) & 1;
-        self.pos += 1;
-        Some(val as u32)
-    }
-
-    fn read_bits(&mut self, n: u32) -> Option<u32> {
-        if n == 0 {
-            return Some(0);
-        }
-        if n > 32 {
-            return None;
-        }
-        let mut value: u32 = 0;
-        for i in 0..n {
-            let bit = self.read_bit()?;
-            value |= bit << i;
-        }
-        Some(value)
-    }
-
-    fn skip(&mut self, n: usize) -> Option<()> {
-        let end = self.pos + n;
-        if end > self.data.len() * 8 {
-            return None;
-        }
-        self.pos = end;
-        Some(())
-    }
-
-    /// Read a NUL-terminated string (byte by byte via bit reader).
-    fn read_string(&mut self) -> Option<()> {
-        loop {
-            let byte = self.read_bits(8)? as u8;
-            if byte == 0 {
-                return Some(());
-            }
-        }
-    }
+fn write_u32_le(data: &mut [u8], offset: usize, value: u32) {
+    data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
 /// Source Engine writes bits LSB-first within each byte.
