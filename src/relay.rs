@@ -78,7 +78,7 @@ pub fn spawn_backend_relay(
                         if matches!(classify(pkt), Packet::Channel) {
                             let raw_seq = read_seq(pkt);
                             last_backend_seq.store(
-                                raw_seq.wrapping_add(translator.outgoing_offset),
+                                raw_seq.wrapping_add(translator.backend_seq_offset),
                                 Ordering::Release,
                             );
                             // Capture the netchannel challenge from the
