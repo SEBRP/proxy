@@ -1,21 +1,18 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Instant;
 
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 
 use crate::protocol::{
-    MAX_PACKET_SIZE, Packet, SeqTranslator, build_channel_disconnect, classify, describe_packet,
-    hex_prefix, read_channel_challenge, read_seq, sniff_disconnect,
+    MAX_PACKET_SIZE, Packet, build_channel_disconnect, classify, describe_packet,
+    hex_prefix, read_channel_challenge, read_seq, sniff_disconnect, write_seq,
 };
 use crate::session::SessionStore;
 
 /// Spawn a backend→client relay task.
-///
-/// Used for both the initial connection (`SeqTranslator::ZERO`) and
-/// post-transfer connections (with a real offset translator).
 pub fn spawn_backend_relay(
     backend_socket: Arc<UdpSocket>,
     listener: Arc<UdpSocket>,
@@ -23,8 +20,8 @@ pub fn spawn_backend_relay(
     expected_backend: SocketAddr,
     sessions: SessionStore,
     last_backend_seq: Arc<AtomicU32>,
-    translator: SeqTranslator,
     channel_challenge: Arc<AtomicU32>,
+    pending_retry: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         tracing::debug!(
@@ -35,8 +32,6 @@ pub fn spawn_backend_relay(
         let result = std::panic::AssertUnwindSafe(async {
             let mut buf = [0u8; MAX_PACKET_SIZE];
             let mut pkt_count: u64 = 0;
-            // Tracks whether we exited cleanly (backend disconnect handled)
-            // or due to an error (need to notify client + clean up session).
             let mut clean_exit = false;
             loop {
                 match backend_socket.recv_from(&mut buf).await {
@@ -66,7 +61,6 @@ pub fn spawn_backend_relay(
                                 hex_prefix(pkt, 16),
                                 pkt_count,
                             );
-                            translator.translate_to_client(pkt);
                             let _ = listener.send_to(pkt, client_addr).await;
                             sessions.remove(&client_addr);
                             metrics::counter!("disconnects_total", "reason" => "backend")
@@ -77,13 +71,10 @@ pub fn spawn_backend_relay(
 
                         if matches!(classify(pkt), Packet::Channel) {
                             let raw_seq = read_seq(pkt);
-                            last_backend_seq.store(
-                                raw_seq.wrapping_add(translator.backend_seq_offset),
-                                Ordering::Release,
-                            );
+                            last_backend_seq.store(raw_seq, Ordering::Release);
+
                             // Capture the netchannel challenge from the
-                            // first packet that carries one (CAS avoids
-                            // overwriting once set).
+                            // first packet that carries one.
                             if channel_challenge.load(Ordering::Relaxed) == 0 {
                                 if let Some(chal) = read_channel_challenge(pkt) {
                                     if channel_challenge.compare_exchange(
@@ -98,9 +89,15 @@ pub fn spawn_backend_relay(
                                     }
                                 }
                             }
-                        }
 
-                        translator.translate_to_client(pkt);
+                            // Post-injection fixup: Backend→Client SEQ must
+                            // be incremented by 1 to maintain continuity with
+                            // the injected retry packet.
+                            if pending_retry.load(Ordering::Acquire) {
+                                let seq = read_seq(pkt);
+                                write_seq(pkt, seq.wrapping_add(1));
+                            }
+                        }
 
                         if let Err(e) = listener.send_to(pkt, client_addr).await {
                             tracing::warn!(
@@ -127,14 +124,13 @@ pub fn spawn_backend_relay(
                 }
             }
 
-            // Error exit: relay died unexpectedly. Notify client and backend
-            // so neither side holds a ghost connection for sv_timeout.
+            // Error exit: relay died unexpectedly.
             if !clean_exit && sessions.contains(&client_addr) {
                 let out_seq = last_backend_seq.load(Ordering::Relaxed).wrapping_add(1);
                 let chal = channel_challenge.load(Ordering::Relaxed);
                 let reason = "Connection to backend lost";
                 let client_pkt = build_channel_disconnect(out_seq, 0, reason, chal);
-                let backend_pkt = build_channel_disconnect(out_seq, 0, reason, translator.backend_challenge);
+                let backend_pkt = build_channel_disconnect(out_seq, 0, reason, chal);
                 let _ = listener.send_to(&client_pkt, client_addr).await;
                 let _ = backend_socket.send_to(&backend_pkt, expected_backend).await;
                 sessions.remove(&client_addr);
@@ -160,7 +156,7 @@ pub fn spawn_backend_relay(
                 let chal = channel_challenge.load(Ordering::Relaxed);
                 let reason = "Internal proxy error";
                 let client_pkt = build_channel_disconnect(out_seq, 0, reason, chal);
-                let backend_pkt = build_channel_disconnect(out_seq, 0, reason, translator.backend_challenge);
+                let backend_pkt = build_channel_disconnect(out_seq, 0, reason, chal);
                 let _ = listener.send_to(&client_pkt, client_addr).await;
                 let _ = backend_socket.send_to(&backend_pkt, expected_backend).await;
                 sessions.remove(&client_addr);

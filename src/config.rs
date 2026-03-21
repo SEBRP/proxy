@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{SocketAddr, ToSocketAddrs};
 
 use serde::Deserialize;
 
@@ -144,7 +144,7 @@ pub struct ServerConfig {
     #[serde(default)]
     pub password: Option<String>,
 
-    /// Avoids repeated `.parse()` on the hot path.
+    /// Resolved at config load time via DNS. Avoids repeated lookups on the hot path.
     #[serde(skip)]
     pub addr: Option<SocketAddr>,
 }
@@ -167,14 +167,25 @@ impl Config {
 
     fn resolve_addresses(&mut self) -> anyhow::Result<()> {
         for server in &mut self.servers {
-            let addr: SocketAddr = server.address.parse().map_err(|e| {
-                anyhow::anyhow!(
-                    "Invalid address '{}' for server '{}': {}",
-                    server.address,
-                    server.name,
-                    e
-                )
-            })?;
+            let addr = server
+                .address
+                .to_socket_addrs()
+                .map_err(|e| {
+                    anyhow::anyhow!(
+                        "Failed to resolve address '{}' for server '{}': {}",
+                        server.address,
+                        server.name,
+                        e
+                    )
+                })?
+                .next()
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "Address '{}' for server '{}' resolved to no addresses",
+                        server.address,
+                        server.name,
+                    )
+                })?;
             server.addr = Some(addr);
         }
         Ok(())

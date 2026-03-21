@@ -16,7 +16,6 @@ use sv_proxy::config::Config;
 use sv_proxy::protocol::{NetMessage, OOB_HEADER, OobType, build_channel_disconnect};
 use sv_proxy::proxy::Proxy;
 use sv_proxy::session::SessionStore;
-use sv_proxy::transfer::TransferEngine;
 
 fn empty_health_map() -> ServerHealthMap {
     Arc::new(dashmap::DashMap::new())
@@ -81,32 +80,6 @@ async fn start_proxy(toml_str: &str) -> (SessionStore, SocketAddr, tokio::task::
     (sessions, proxy_addr, handle)
 }
 
-/// Start the proxy and also return a TransferEngine for transfer tests.
-async fn start_proxy_with_transfer(
-    toml_str: &str,
-) -> (
-    SessionStore,
-    SocketAddr,
-    TransferEngine,
-    tokio::task::JoinHandle<()>,
-) {
-    let config = Config::parse(toml_str).unwrap();
-    let config = Arc::new(ArcSwap::new(Arc::new(config)));
-    let sessions = SessionStore::new();
-    let health_map = empty_health_map();
-    let proxy = Proxy::new(config.clone(), sessions.clone(), health_map.clone())
-        .await
-        .unwrap();
-    let proxy_addr = proxy.listener().local_addr().unwrap();
-    let listener = proxy.listener();
-    let transfer_engine = TransferEngine::new(sessions.clone(), listener, config, health_map)
-        .with_handshake_timeout(Duration::from_millis(500));
-    let handle = tokio::spawn(async move {
-        proxy.run().await.ok();
-    });
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    (sessions, proxy_addr, transfer_engine, handle)
-}
 
 /// Helper: build a fake C2S_CONNECT OOB packet.
 /// Layout after OOB header + type byte:
@@ -459,130 +432,32 @@ fn read_pkt_ack(data: &[u8]) -> u32 {
     u32::from_le_bytes(data[4..8].try_into().unwrap())
 }
 
-/// Test: sequence translation round-trip.
-/// Simulates: backend sends seq=1..5, proxy translates with offset,
-/// client receives translated seq, client sends ack, proxy translates
-/// ack back for backend.
+
+/// Test: retry command packet is valid and received by client.
 #[tokio::test]
-async fn sequence_translation_round_trip() {
-    // Simulate the sequence flow after a transfer with offset 5000
-    let (backend, _backend_port) = ephemeral_socket().await;
-    let (client, _client_port) = ephemeral_socket().await;
-
-    // Set up two sockets to act as proxy relay channels
-    let (proxy_to_client, _) = ephemeral_socket().await;
-    let (proxy_to_backend, _) = ephemeral_socket().await;
-
-    let backend_addr = backend.local_addr().unwrap();
-    let client_addr = client.local_addr().unwrap();
-
-    let offset: u32 = 5000;
-
-    // Backend sends seq=1, ack=100 (backend's ack of client)
-    let backend_pkt = make_channel_packet(1, 100, b"game_data");
-    backend
-        .send_to(&backend_pkt, proxy_to_backend.local_addr().unwrap())
-        .await
-        .unwrap();
-
-    // Proxy receives from backend
-    let mut buf = [0u8; 1500];
-    let (len, _) = recv_timeout(&proxy_to_backend, &mut buf, 500, "proxy recv from backend").await;
-
-    // Apply translation: seq += offset
-    let translated_seq = read_pkt_seq(&buf[..len]).wrapping_add(offset);
-    buf[0..4].copy_from_slice(&translated_seq.to_le_bytes());
-
-    // Forward to client
-    proxy_to_client
-        .send_to(&buf[..len], client_addr)
-        .await
-        .unwrap();
-    let (len, _) = recv_timeout(&client, &mut buf, 500, "client recv").await;
-
-    // Client sees seq=5001 (1 + 5000)
-    assert_eq!(read_pkt_seq(&buf[..len]), 5001);
-    assert_eq!(read_pkt_ack(&buf[..len]), 100); // ack unchanged
-
-    // Client responds with ack=5001 (acking the translated seq)
-    let client_pkt = make_channel_packet(200, 5001, b"client_ack");
-    client
-        .send_to(&client_pkt, proxy_to_client.local_addr().unwrap())
-        .await
-        .unwrap();
-
-    let (len, _) = recv_timeout(&proxy_to_client, &mut buf, 500, "proxy recv from client").await;
-
-    // Proxy translates ack back: ack -= offset
-    let translated_ack = read_pkt_ack(&buf[..len]).wrapping_sub(offset);
-    buf[4..8].copy_from_slice(&translated_ack.to_le_bytes());
-
-    // Forward to backend
-    proxy_to_backend
-        .send_to(&buf[..len], backend_addr)
-        .await
-        .unwrap();
-    let (len, _) = recv_timeout(&backend, &mut buf, 500, "backend recv ack").await;
-
-    // Backend sees ack=1 (5001 - 5000) — correct!
-    assert_eq!(read_pkt_ack(&buf[..len]), 1);
-    assert_eq!(read_pkt_seq(&buf[..len]), 200); // client seq unchanged
-}
-
-/// Test: signon reset packet is valid and detectable.
-/// The client side can distinguish it from OOB packets and normal data.
-#[tokio::test]
-async fn signon_reset_delivery() {
+async fn retry_command_delivery() {
     let (client, _) = ephemeral_socket().await;
     let (proxy_listener, _) = ephemeral_socket().await;
     let client_addr = client.local_addr().unwrap();
 
-    // Build and send the signon reset packet
-    let reset_pkt = build_signon_reset_test(1000, 999);
+    let retry_pkt = sv_proxy::protocol::build_retry_command(1000, 999, 0);
     proxy_listener
-        .send_to(&reset_pkt, client_addr)
+        .send_to(&retry_pkt, client_addr)
         .await
         .unwrap();
 
     let mut buf = [0u8; 1500];
-    let (len, _) = recv_timeout(&client, &mut buf, 500, "signon reset recv").await;
+    let (len, _) = recv_timeout(&client, &mut buf, 500, "retry recv").await;
 
-    // Verify it's a valid channel packet (not OOB)
     let data = &buf[..len];
-    assert!(data.len() >= 9, "Packet too short for channel header");
+    assert!(data.len() >= 13, "Packet too short for channel header");
     assert_ne!(&data[0..4], &OOB_HEADER, "Must not look like OOB");
-
-    // Verify sequence header
     assert_eq!(read_pkt_seq(data), 1000);
     assert_eq!(read_pkt_ack(data), 999);
-    assert_eq!(data[8], 0x00); // flags: unreliable
 
-    // Verify the message payload contains net_SignonState
-    // byte 9 should be 0x86 (type=6 in lower 6 bits + state=2 bits 0-1 in upper 2 bits)
-    assert_eq!(
-        data[9], 0x86,
-        "First payload byte must encode net_SignonState type=6 + state=2"
-    );
-    assert_eq!(
-        data[10], 0xC0,
-        "Second payload byte must encode state bits 2-7 + spawn_count bits 0-1"
-    );
-
-    // Total packet length: 9 (header) + 6 (46 bits of message, padded to 6 bytes)
-    assert_eq!(len, 15);
-}
-
-/// Build a signon reset (replica of protocol::build_signon_reset for test use).
-fn build_signon_reset_test(out_seq: u32, in_ack: u32) -> Vec<u8> {
-    let mut packet = Vec::with_capacity(16);
-    packet.extend_from_slice(&out_seq.to_le_bytes());
-    packet.extend_from_slice(&in_ack.to_le_bytes());
-    packet.push(0x00);
-
-    // Message: net_SignonState (type=6, 6 bits) + state=2 (8 bits) + spawn_count=-1 (32 bits)
-    // Pre-computed bytes: [0x86, 0xC0, 0xFF, 0xFF, 0xFF, 0x3F]
-    packet.extend_from_slice(&[0x86, 0xC0, 0xFF, 0xFF, 0xFF, 0x3F]);
-    packet
+    // Packet layout: seq(4) + ack(4) + flags(1) + checksum(2) + relState(1) + payload
+    // With challenge=0, payload starts at offset 12.
+    assert_eq!(data[12] & 0x3F, NetMessage::StringCmd as u8);
 }
 
 /// Test: OOB packets pass through without sequence translation.
@@ -612,148 +487,7 @@ async fn oob_packets_not_translated() {
     assert_eq!(&buf[..len], &oob_pkt[..]);
 }
 
-/// Test: simulated OOB handshake flow (challenge → connect → accept).
-/// Uses real UDP sockets to verify packet formats.
-#[tokio::test]
-async fn oob_handshake_simulation() {
-    let (fake_backend, _) = ephemeral_socket().await;
-    let (proxy_sock, _) = ephemeral_socket().await;
-    let backend_addr = fake_backend.local_addr().unwrap();
 
-    // Step 1: Proxy sends challenge request
-    let challenge_req = build_challenge_request_test();
-    proxy_sock
-        .send_to(&challenge_req, backend_addr)
-        .await
-        .unwrap();
-
-    let mut buf = [0u8; 4096];
-    let (_len, from) = recv_timeout(&fake_backend, &mut buf, 500, "backend recv challenge").await;
-
-    // Verify it's an OOB challenge packet
-    assert_eq!(&buf[..4], &OOB_HEADER);
-    assert_eq!(buf[4], OobType::A2sGetChallenge as u8);
-    // "connect\0" at offset 5
-    assert_eq!(&buf[5..13], b"connect\0");
-
-    // Step 2: Backend sends challenge response
-    let challenge_resp = build_challenge_response_test(12345);
-    fake_backend.send_to(&challenge_resp, from).await.unwrap();
-
-    let (_len, _) = recv_timeout(&proxy_sock, &mut buf, 500, "proxy recv challenge").await;
-    assert_eq!(&buf[..4], &OOB_HEADER);
-    assert_eq!(buf[4], OobType::S2cChallenge as u8);
-    // With magic prefix, server_challenge is at offset 9
-    let magic = i32::from_le_bytes(buf[5..9].try_into().unwrap());
-    assert_eq!(magic, sv_proxy::protocol::S2C_MAGICVERSION);
-    let challenge = i32::from_le_bytes(buf[9..13].try_into().unwrap());
-    assert_eq!(challenge, 12345);
-
-    // Step 3: Proxy sends connect with the challenge
-    let cached_payload = build_fake_connect_payload(99999); // old challenge
-    let connect_pkt = rebuild_connect_with_challenge(&cached_payload, challenge);
-    proxy_sock
-        .send_to(&connect_pkt, backend_addr)
-        .await
-        .unwrap();
-
-    let (_len, from) = recv_timeout(&fake_backend, &mut buf, 500, "backend recv connect").await;
-    assert_eq!(&buf[..4], &OOB_HEADER);
-    assert_eq!(buf[4], OobType::C2sConnect as u8);
-    // Verify the challenge was updated
-    let sent_challenge = i32::from_le_bytes(buf[5 + 8..5 + 12].try_into().unwrap());
-    assert_eq!(
-        sent_challenge, 12345,
-        "Connect packet must contain the fresh challenge"
-    );
-
-    // Step 4: Backend accepts
-    let accept_pkt = build_accept_response_test();
-    fake_backend.send_to(&accept_pkt, from).await.unwrap();
-
-    let (_len, _) = recv_timeout(&proxy_sock, &mut buf, 500, "proxy recv accept").await;
-    assert_eq!(&buf[..4], &OOB_HEADER);
-    assert_eq!(buf[4], OobType::S2cConnection as u8);
-}
-
-fn build_challenge_request_test() -> Vec<u8> {
-    let mut pkt = Vec::new();
-    pkt.extend_from_slice(&OOB_HEADER);
-    pkt.push(OobType::A2sGetChallenge as u8);
-    pkt.extend_from_slice(b"connect\0");
-    pkt.extend_from_slice(&24i32.to_le_bytes());
-    pkt
-}
-
-fn build_challenge_response_test(challenge: i32) -> Vec<u8> {
-    let mut pkt = Vec::new();
-    pkt.extend_from_slice(&OOB_HEADER);
-    pkt.push(OobType::S2cChallenge as u8);
-    pkt.extend_from_slice(&sv_proxy::protocol::S2C_MAGICVERSION.to_le_bytes());
-    pkt.extend_from_slice(&challenge.to_le_bytes());
-    pkt.extend_from_slice(&0i32.to_le_bytes()); // client_challenge echo
-    pkt.extend_from_slice(&3i32.to_le_bytes()); // auth protocol
-    pkt.extend_from_slice(&[0; 16]); // padding
-    pkt
-}
-
-fn build_fake_connect_payload(challenge: i32) -> Vec<u8> {
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&24i32.to_le_bytes()); // protocol version
-    payload.extend_from_slice(&3i32.to_le_bytes()); // auth protocol
-    payload.extend_from_slice(&challenge.to_le_bytes()); // challenge #
-    payload.extend_from_slice(b"TestPlayer\0");
-    payload.extend_from_slice(b"\0"); // password
-    payload.extend_from_slice(b"fake_auth_ticket_data");
-    payload
-}
-
-fn rebuild_connect_with_challenge(cached_payload: &[u8], new_challenge: i32) -> Vec<u8> {
-    let mut payload = cached_payload.to_vec();
-    payload[8..12].copy_from_slice(&new_challenge.to_le_bytes());
-    let mut pkt = Vec::with_capacity(5 + payload.len());
-    pkt.extend_from_slice(&OOB_HEADER);
-    pkt.push(OobType::C2sConnect as u8);
-    pkt.extend_from_slice(&payload);
-    pkt
-}
-
-fn build_accept_response_test() -> Vec<u8> {
-    let mut pkt = Vec::new();
-    pkt.extend_from_slice(&OOB_HEADER);
-    pkt.push(OobType::S2cConnection as u8);
-    pkt.extend_from_slice(&[0; 8]); // padding
-    pkt
-}
-
-/// Test: cumulative sequence translation across two transfers.
-/// offset₁ = 1000, offset₂ = 1000 + 500 + 1 = 1501
-#[tokio::test]
-async fn cumulative_sequence_translation() {
-    // First backend: last seq was 1000 (raw)
-    // Transfer → offset becomes 1001 (1000 + 1 for the injected reset)
-    let offset_1: u32 = 1001;
-
-    // Backend B sends seq=1 → client sees 1001 + 1 = 1002
-    let pkt = make_channel_packet(1, 0, b"data");
-    let client_seq = read_pkt_seq(&pkt).wrapping_add(offset_1);
-    assert_eq!(client_seq, 1002);
-
-    // Backend B sends up to seq=500, translated: 500 + 1001 = 1501
-    let last_b_translated = 500_u32.wrapping_add(offset_1);
-    assert_eq!(last_b_translated, 1501);
-
-    // Second transfer: new offset = last_translated + 1 = 1502
-    let offset_2: u32 = 1502;
-
-    // Backend C sends seq=1 → client sees 1502 + 1 = 1503
-    let client_seq_c = 1_u32.wrapping_add(offset_2);
-    assert_eq!(client_seq_c, 1503);
-
-    // Client acks 1503 → backend C should see 1503 - 1502 = 1
-    let backend_ack = 1503_u32.wrapping_sub(offset_2);
-    assert_eq!(backend_ack, 1);
-}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Protocol-level behavior tests: handshake gating, queries, disconnects
@@ -780,13 +514,7 @@ fn make_a2s_info() -> Vec<u8> {
 
 /// Helper: build a channel packet containing net_Disconnect (type=1)
 fn make_disconnect_packet(seq: u32, ack: u32) -> Vec<u8> {
-    let mut pkt = Vec::with_capacity(16);
-    pkt.extend_from_slice(&seq.to_le_bytes()); // outgoing seq
-    pkt.extend_from_slice(&ack.to_le_bytes()); // ack
-    pkt.push(0x00); // flags: unreliable
-    pkt.push(NetMessage::Disconnect as u8);
-    pkt.extend_from_slice(b"Bye\0"); // disconnect reason (string after type)
-    pkt
+    build_channel_disconnect(seq, ack, "Bye", 0)
 }
 
 /// Test: random junk / non-handshake packets do NOT create sessions.
@@ -965,8 +693,9 @@ async fn backend_disconnect_removes_session() {
     // Client should receive the disconnect
     let (len, _) = recv_timeout(&client, &mut buf, 500, "client recv disconnect").await;
     // Verify it's a channel packet with NET_DISCONNECT
-    assert!(len >= 10);
-    assert_eq!(buf[9] & 0x3F, 0x01, "Client should receive NET_DISCONNECT");
+    // Packet layout: seq(4) + ack(4) + flags(1) + checksum(2) + relState(1) + payload
+    assert!(len >= 13);
+    assert_eq!(buf[12] & 0x3F, 0x01, "Client should receive NET_DISCONNECT");
 
     // Give the reverse relay time to clean up
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -979,214 +708,6 @@ async fn backend_disconnect_removes_session() {
     handle.abort();
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-// Transfer rollback tests
-// ═══════════════════════════════════════════════════════════════════════════
-
-/// Test: when a transfer's OOB handshake times out (target backend not
-/// responding), the client receives a disconnect packet with an error
-/// message and the session is removed instead of being left in limbo.
-#[tokio::test]
-async fn transfer_handshake_timeout_disconnects_client() {
-    let (backend, backend_port) = ephemeral_socket().await;
-    // "unreachable" backend — bind a socket but never read from it
-    let (_dead_backend, dead_port) = ephemeral_socket().await;
-    let toml = make_config(
-        0,
-        &[("lobby", backend_port, true), ("dead", dead_port, false)],
-    );
-    let (sessions, proxy_addr, transfer_engine, handle) = start_proxy_with_transfer(&toml).await;
-
-    let (client, _) = ephemeral_socket().await;
-
-    // Connect client through handshake
-    client
-        .send_to(&make_getchallenge(), proxy_addr)
-        .await
-        .unwrap();
-    let mut buf = [0u8; 1500];
-    recv_timeout(&backend, &mut buf, 500, "backend recv challenge").await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(sessions.active_count(), 1, "Session should exist");
-
-    // Send C2S_CONNECT so the proxy caches the auth payload
-    let connect = make_connect_packet(12345, "");
-    client.send_to(&connect, proxy_addr).await.unwrap();
-    recv_timeout(&backend, &mut buf, 500, "backend recv connect").await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    // Attempt transfer to the dead backend — should fail
-    let client_addr = client.local_addr().unwrap();
-    let result = transfer_engine.execute_transfer(client_addr, "dead").await;
-    assert!(
-        result.is_err(),
-        "Transfer should fail when backend doesn't respond"
-    );
-
-    // Client receives 3 signon reset copies (retransmission) + 1 disconnect.
-    // Drain all signon resets first.
-    for i in 0..3 {
-        let (len, _) = recv_timeout(
-            &client,
-            &mut buf,
-            1000,
-            &format!("client recv signon reset #{}", i + 1),
-        )
-        .await;
-        assert!(len >= 10, "Signon reset packet too short");
-        assert_eq!(
-            buf[9] & 0x3F,
-            6,
-            "Packet should be NET_SIGNONSTATE (signon reset)"
-        );
-    }
-
-    let recv_result = timeout(Duration::from_millis(200), client.recv_from(&mut buf)).await;
-    assert!(
-        recv_result.is_ok(),
-        "Client should receive a disconnect packet"
-    );
-    let (len, _) = recv_result.unwrap().unwrap();
-
-    // Verify it's a channel packet with NET_DISCONNECT (type 1 in lower 6 bits)
-    assert!(len >= 10, "Disconnect packet too short");
-    assert_eq!(buf[9] & 0x3F, 0x01, "Client should receive NET_DISCONNECT");
-
-    // Session must be removed
-    assert_eq!(
-        sessions.active_count(),
-        0,
-        "Session must be removed after failed transfer"
-    );
-
-    handle.abort();
-}
-
-/// Test: when a transfer is attempted without a cached connect payload,
-/// the client receives a disconnect and the session is cleaned up.
-#[tokio::test]
-async fn transfer_no_cached_connect_disconnects_client() {
-    let (backend, backend_port) = ephemeral_socket().await;
-    let (_backend_b, port_b) = ephemeral_socket().await;
-    let toml = make_config(
-        0,
-        &[("lobby", backend_port, true), ("other", port_b, false)],
-    );
-    let (sessions, proxy_addr, transfer_engine, handle) = start_proxy_with_transfer(&toml).await;
-
-    let (client, _) = ephemeral_socket().await;
-
-    // Connect client via handshake but do NOT send C2S_CONNECT (no cached payload)
-    client
-        .send_to(&make_getchallenge(), proxy_addr)
-        .await
-        .unwrap();
-    let mut buf = [0u8; 1500];
-    recv_timeout(&backend, &mut buf, 500, "backend recv challenge").await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(sessions.active_count(), 1);
-
-    // Attempt transfer — should fail because there's no cached auth ticket
-    let client_addr = client.local_addr().unwrap();
-    let result = transfer_engine.execute_transfer(client_addr, "other").await;
-    assert!(
-        result.is_err(),
-        "Transfer should fail without cached connect payload"
-    );
-
-    // Client receives: signon resets (3 copies) then disconnect
-    for i in 0..3 {
-        let (len, _) = recv_timeout(
-            &client,
-            &mut buf,
-            1000,
-            &format!("client recv signon reset #{}", i + 1),
-        )
-        .await;
-        assert!(len >= 10);
-        assert_eq!(buf[9] & 0x3F, 6, "Packet should be NET_SIGNONSTATE");
-    }
-
-    let recv_result = timeout(Duration::from_millis(200), client.recv_from(&mut buf)).await;
-    assert!(
-        recv_result.is_ok(),
-        "Client should receive a disconnect packet"
-    );
-    let (len, _) = recv_result.unwrap().unwrap();
-    assert!(len >= 10);
-    assert_eq!(buf[9] & 0x3F, 0x01, "Client should receive NET_DISCONNECT");
-
-    // Session must be removed
-    assert_eq!(sessions.active_count(), 0, "Session must be removed");
-
-    handle.abort();
-}
-
-/// Test: the signon reset packet is sent multiple times (retransmission)
-/// during a failed transfer. Verifies all copies are identical and have
-/// the correct sequence numbers.
-#[tokio::test]
-async fn signon_reset_retransmission() {
-    let (backend, backend_port) = ephemeral_socket().await;
-    let (_dead_backend, dead_port) = ephemeral_socket().await;
-    let toml = make_config(
-        0,
-        &[("lobby", backend_port, true), ("dead", dead_port, false)],
-    );
-    let (_sessions, proxy_addr, transfer_engine, handle) = start_proxy_with_transfer(&toml).await;
-
-    let (client, _) = ephemeral_socket().await;
-
-    // Establish session and cache connect payload
-    client
-        .send_to(&make_getchallenge(), proxy_addr)
-        .await
-        .unwrap();
-    let mut buf = [0u8; 1500];
-    recv_timeout(&backend, &mut buf, 500, "backend recv challenge").await;
-    let connect = make_connect_packet(12345, "");
-    client.send_to(&connect, proxy_addr).await.unwrap();
-    recv_timeout(&backend, &mut buf, 500, "backend recv connect").await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    // Trigger failing transfer
-    let client_addr = client.local_addr().unwrap();
-    let result = transfer_engine.execute_transfer(client_addr, "dead").await;
-    assert!(result.is_err());
-
-    // Collect all signon reset copies
-    let mut resets = Vec::new();
-    for i in 0..3 {
-        let (len, _) = recv_timeout(&client, &mut buf, 1000, &format!("reset #{}", i + 1)).await;
-        resets.push(buf[..len].to_vec());
-    }
-
-    // All 3 copies must be identical
-    assert_eq!(
-        resets[0], resets[1],
-        "Reset copies 1 and 2 must be identical"
-    );
-    assert_eq!(
-        resets[1], resets[2],
-        "Reset copies 2 and 3 must be identical"
-    );
-
-    // Verify the reset packet structure
-    let pkt = &resets[0];
-    assert!(pkt.len() >= 10);
-    assert_ne!(&pkt[0..4], &OOB_HEADER, "Must be a channel packet, not OOB");
-    assert_eq!(pkt[8], 0x00, "Flags should be unreliable");
-    assert_eq!(
-        pkt[9] & 0x3F,
-        NetMessage::SignonState as u8,
-        "Message type should be NET_SIGNONSTATE"
-    );
-
-    // Drain the disconnect packet
-    recv_timeout(&client, &mut buf, 500, "disconnect").await;
-
-    handle.abort();
-}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Rate limiting tests
@@ -1380,128 +901,6 @@ async fn graceful_shutdown_disconnects_clients() {
     assert!(len_b > 9, "Client B should receive a disconnect packet");
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-// Transfer handshake integration tests
-// ═══════════════════════════════════════════════════════════════════════════
-
-/// Test: full transfer with a mock backend that responds to the OOB handshake.
-/// Verifies: challenge→connect→accept flow, session update, and post-transfer
-/// packet routing (client→B, B→client, A receives nothing).
-#[tokio::test]
-async fn transfer_full_oob_handshake() {
-    let (backend_a, port_a) = ephemeral_socket().await;
-    let (backend_b_sock, port_b) = ephemeral_socket().await;
-    let backend_b = Arc::new(backend_b_sock);
-    let toml = make_config(0, &[("lobby", port_a, true), ("arena", port_b, false)]);
-    let (sessions, proxy_addr, transfer_engine, handle) = start_proxy_with_transfer(&toml).await;
-
-    let (client, _) = ephemeral_socket().await;
-    let mut buf = [0u8; 4096];
-
-    // 1. Client connects via A2S_GETCHALLENGE → session created on lobby
-    client
-        .send_to(&make_getchallenge(), proxy_addr)
-        .await
-        .unwrap();
-    recv_timeout(&backend_a, &mut buf, 500, "lobby recv challenge").await;
-
-    // 2. Client sends C2S_CONNECT so the proxy caches the auth payload
-    let connect = make_connect_packet(42, "");
-    client.send_to(&connect, proxy_addr).await.unwrap();
-    recv_timeout(&backend_a, &mut buf, 500, "lobby recv connect").await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(sessions.active_count(), 1);
-
-    let client_addr = client.local_addr().unwrap();
-
-    // 3. Spawn a mock backend B that responds to the OOB handshake
-    let bb = backend_b.clone();
-    let handshake_handler = tokio::spawn(async move {
-        let mut buf = [0u8; 4096];
-
-        // Receive A2S_GETCHALLENGE from proxy
-        let (len, from) = recv_timeout(&bb, &mut buf, 2000, "B recv challenge").await;
-        assert_eq!(
-            sv_proxy::protocol::oob_type(&buf[..len]),
-            Some(OobType::A2sGetChallenge),
-            "Expected A2S_GETCHALLENGE"
-        );
-
-        // Respond with S2C_CHALLENGE
-        let challenge: i32 = 99999;
-        let mut resp = Vec::new();
-        resp.extend_from_slice(&OOB_HEADER);
-        resp.push(OobType::S2cChallenge as u8);
-        resp.extend_from_slice(&sv_proxy::protocol::S2C_MAGICVERSION.to_le_bytes());
-        resp.extend_from_slice(&challenge.to_le_bytes());
-        resp.extend_from_slice(&0i32.to_le_bytes()); // client_challenge echo
-        resp.extend_from_slice(&3i32.to_le_bytes()); // auth protocol
-        resp.extend_from_slice(&[0; 16]); // padding
-        bb.send_to(&resp, from).await.unwrap();
-
-        // Receive C2S_CONNECT with the new challenge
-        let (len, from) = recv_timeout(&bb, &mut buf, 2000, "B recv connect").await;
-        assert_eq!(
-            sv_proxy::protocol::oob_type(&buf[..len]),
-            Some(OobType::C2sConnect),
-            "Expected C2S_CONNECT"
-        );
-        // Verify the challenge was replaced with the one we sent
-        let payload = &buf[5..len]; // skip OOB header + type
-        let recv_challenge = i32::from_le_bytes(payload[8..12].try_into().unwrap());
-        assert_eq!(recv_challenge, challenge, "Challenge must be updated");
-
-        // Send S2C_CONNECTION (accept)
-        let mut accept = Vec::new();
-        accept.extend_from_slice(&OOB_HEADER);
-        accept.push(OobType::S2cConnection as u8);
-        accept.extend_from_slice(&[0; 8]);
-        bb.send_to(&accept, from).await.unwrap();
-
-        from // proxy's ephemeral addr for backend B
-    });
-
-    // 4. Execute transfer
-    let result = transfer_engine.execute_transfer(client_addr, "arena").await;
-    assert!(
-        result.is_ok(),
-        "Transfer should succeed: {:?}",
-        result.err()
-    );
-
-    let proxy_ephemeral = handshake_handler.await.unwrap();
-
-    // 5. Session should now point to arena
-    {
-        let expected_addr: SocketAddr = format!("127.0.0.1:{port_b}").parse().unwrap();
-        assert_eq!(
-            sessions.get_backend_addr(&client_addr).unwrap(),
-            expected_addr
-        );
-        assert_eq!(sessions.get_backend_name(&client_addr).unwrap(), "arena");
-        assert!(!sessions.is_transferring(&client_addr));
-    }
-
-    // 6. Drain signon resets that the client received during transfer
-    for _ in 0..3 {
-        let _ = timeout(Duration::from_millis(200), client.recv_from(&mut buf)).await;
-    }
-
-    // 7. Client→Backend B: send a channel packet through the proxy
-    let test_pkt = make_channel_packet(10, 5, b"post_transfer");
-    client.send_to(&test_pkt, proxy_addr).await.unwrap();
-    let (len, _) = recv_timeout(&backend_b, &mut buf, 500, "B recv post-transfer").await;
-    assert!(len > 0, "Backend B should receive the packet");
-
-    // 8. Backend B→Client: send a reply through the relay
-    let reply = make_channel_packet(1, 0, b"from_arena");
-    backend_b.send_to(&reply, proxy_ephemeral).await.unwrap();
-    let (len, from) = recv_timeout(&client, &mut buf, 500, "client recv from arena").await;
-    assert_eq!(from, proxy_addr, "Reply must come from the proxy listener");
-    assert!(len > 0);
-
-    handle.abort();
-}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // Password injection tests
@@ -1572,101 +971,3 @@ async fn no_password_passthrough() {
     handle.abort();
 }
 
-/// Test: password injection during a transfer — the target backend's password
-/// is injected into the C2S_CONNECT packet sent during the OOB handshake.
-#[tokio::test]
-async fn password_injection_on_transfer() {
-    let (backend_a, port_a) = ephemeral_socket().await;
-    let (backend_b_sock, port_b) = ephemeral_socket().await;
-    let backend_b = Arc::new(backend_b_sock);
-    let toml = make_config_with_passwords(
-        0,
-        &[
-            ("lobby", port_a, true, Some("alpha")),
-            ("arena", port_b, false, Some("beta")),
-        ],
-    );
-    let (sessions, proxy_addr, transfer_engine, handle) = start_proxy_with_transfer(&toml).await;
-
-    let (client, _) = ephemeral_socket().await;
-    let mut buf = [0u8; 4096];
-
-    // Client connects and sends C2S_CONNECT (password will be replaced to "alpha")
-    client
-        .send_to(&make_getchallenge(), proxy_addr)
-        .await
-        .unwrap();
-    recv_timeout(&backend_a, &mut buf, 500, "lobby recv challenge").await;
-
-    let connect = make_connect_packet(42, "clientpw");
-    client.send_to(&connect, proxy_addr).await.unwrap();
-    let (len, _) = recv_timeout(&backend_a, &mut buf, 500, "lobby recv connect").await;
-    // Verify lobby got "alpha" (not "clientpw")
-    let lobby_pw = extract_password_from_connect(&buf[..len]).unwrap();
-    assert_eq!(
-        lobby_pw, "alpha",
-        "Lobby should get its configured password"
-    );
-
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let client_addr = client.local_addr().unwrap();
-
-    // Mock backend B: respond to handshake and capture the password
-    let bb = backend_b.clone();
-    let handshake_handler = tokio::spawn(async move {
-        let mut buf = [0u8; 4096];
-
-        // Receive challenge request
-        let (len, from) = recv_timeout(&bb, &mut buf, 2000, "B recv challenge").await;
-        assert_eq!(
-            sv_proxy::protocol::oob_type(&buf[..len]),
-            Some(OobType::A2sGetChallenge)
-        );
-
-        // Respond
-        let challenge: i32 = 77777;
-        let mut resp = Vec::new();
-        resp.extend_from_slice(&OOB_HEADER);
-        resp.push(OobType::S2cChallenge as u8);
-        resp.extend_from_slice(&sv_proxy::protocol::S2C_MAGICVERSION.to_le_bytes());
-        resp.extend_from_slice(&challenge.to_le_bytes());
-        resp.extend_from_slice(&0i32.to_le_bytes()); // client_challenge echo
-        resp.extend_from_slice(&3i32.to_le_bytes());
-        resp.extend_from_slice(&[0; 16]);
-        bb.send_to(&resp, from).await.unwrap();
-
-        // Receive C2S_CONNECT — check the password
-        let (len, from) = recv_timeout(&bb, &mut buf, 2000, "B recv connect").await;
-        assert_eq!(
-            sv_proxy::protocol::oob_type(&buf[..len]),
-            Some(OobType::C2sConnect)
-        );
-        let received_pw = extract_password_from_connect(&buf[..len]).unwrap();
-        assert_eq!(
-            received_pw, "beta",
-            "Transfer connect must contain target backend's password"
-        );
-
-        // Accept
-        let mut accept = Vec::new();
-        accept.extend_from_slice(&OOB_HEADER);
-        accept.push(OobType::S2cConnection as u8);
-        accept.extend_from_slice(&[0; 8]);
-        bb.send_to(&accept, from).await.unwrap();
-    });
-
-    // Execute transfer
-    let result = transfer_engine.execute_transfer(client_addr, "arena").await;
-    assert!(
-        result.is_ok(),
-        "Transfer should succeed: {:?}",
-        result.err()
-    );
-
-    handshake_handler.await.unwrap();
-
-    // Session should now point to arena
-    assert_eq!(sessions.get_backend_name(&client_addr).unwrap(), "arena");
-
-    handle.abort();
-}
