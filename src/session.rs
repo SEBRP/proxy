@@ -20,7 +20,6 @@ pub struct Session {
 
     pub last_backend_seq: Arc<AtomicU32>,
     pub last_client_seq: Arc<AtomicU32>,
-    pub transferring: Arc<AtomicBool>,
     /// The netchannel challenge the client expects.  Captured from the
     /// first relayed channel packet with the CHALLENGE flag set.
     /// Zero means "not yet captured".
@@ -54,7 +53,6 @@ impl Session {
             last_activity: now,
             last_backend_seq,
             last_client_seq: Arc::new(AtomicU32::new(0)),
-            transferring: Arc::new(AtomicBool::new(false)),
             channel_challenge,
             pending_retry,
         }
@@ -75,7 +73,7 @@ impl std::fmt::Debug for Session {
             .field("backend_name", &self.backend_name)
             .field("connected_at", &self.connected_at)
             .field("last_activity", &self.last_activity)
-            .field("transferring", &self.transferring.load(Ordering::Relaxed))
+            .field("pending_retry", &self.pending_retry.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -136,28 +134,11 @@ impl SessionStore {
         self.inner.get(client_addr).map(|s| s.backend_addr)
     }
 
-    pub fn get_backend_name(&self, client_addr: &SocketAddr) -> Option<String> {
-        self.inner.get(client_addr).map(|s| s.backend_name.clone())
-    }
-
     pub fn get_session(
         &self,
         client_addr: &SocketAddr,
     ) -> Option<dashmap::mapref::one::Ref<'_, SessionId, Session>> {
         self.inner.get(client_addr)
-    }
-
-    pub fn set_transferring(&self, client_addr: &SocketAddr, transferring: bool) {
-        if let Some(session) = self.inner.get(client_addr) {
-            session.transferring.store(transferring, Ordering::Release);
-        }
-    }
-
-    pub fn is_transferring(&self, client_addr: &SocketAddr) -> bool {
-        self.inner
-            .get(client_addr)
-            .map(|s| s.transferring.load(Ordering::Acquire))
-            .unwrap_or(false)
     }
 
     pub fn abort_relay(&self, client_addr: &SocketAddr) {
@@ -205,15 +186,17 @@ impl SessionStore {
     }
 
     /// Consume a transfer intent for this IP.  Returns the target server
-    /// name if one was pending and hasn't expired.
+    /// name and the time elapsed since the intent was created (i.e. since the
+    /// retry packet was sent), if one was pending and hasn't expired.
     pub fn take_transfer_intent(
         &self,
         client_ip: std::net::IpAddr,
         max_age: std::time::Duration,
-    ) -> Option<String> {
+    ) -> Option<(String, std::time::Duration)> {
         let (_, intent) = self.transfer_intents.remove(&client_ip)?;
-        if intent.created_at.elapsed() < max_age {
-            Some(intent.target_server_name)
+        let elapsed = intent.created_at.elapsed();
+        if elapsed < max_age {
+            Some((intent.target_server_name, elapsed))
         } else {
             None
         }
@@ -251,20 +234,39 @@ impl SessionStore {
     }
 
     /// Find and remove sessions that have been idle longer than `timeout`.
+    /// Pending-retry (mid-transfer) sessions use `transfer_timeout` instead,
+    /// which should match the transfer intent TTL — if the client hasn't
+    /// reconnected by then, the old session is a zombie.
     /// Returns the removed sessions so callers can send disconnect packets
     /// to both the client and backend.
-    pub fn expire_inactive(&self, timeout: std::time::Duration) -> Vec<(SocketAddr, Session)> {
+    pub fn expire_inactive(
+        &self,
+        timeout: std::time::Duration,
+        transfer_timeout: std::time::Duration,
+    ) -> Vec<(SocketAddr, Session)> {
         let now = Instant::now();
 
         // Collect addresses to remove — can't send async disconnects inside
         // DashMap::retain because retain takes a sync closure.
         let mut to_remove = Vec::new();
         for entry in self.inner.iter() {
-            // Mid-transfer sessions are idle by design (client is loading).
-            if entry.value().transferring.load(Ordering::Relaxed) {
+            let idle = now.duration_since(entry.value().last_activity);
+            // Mid-transfer sessions are idle by design (client is reconnecting),
+            // but they still need a deadline: if the client never comes back the
+            // session would stay forever.  Use transfer_timeout for these.
+            if entry.value().pending_retry.load(Ordering::Relaxed) {
+                if idle >= transfer_timeout {
+                    tracing::info!(
+                        "Reaping zombie transfer session {} → {} (idle {:.1}s, transfer timeout {:.1}s)",
+                        entry.key(),
+                        entry.value().backend_name,
+                        idle.as_secs_f64(),
+                        transfer_timeout.as_secs_f64(),
+                    );
+                    to_remove.push(*entry.key());
+                }
                 continue;
             }
-            let idle = now.duration_since(entry.value().last_activity);
             if idle >= timeout {
                 tracing::info!(
                     "Reaping session {} → {} (idle {:.1}s, timeout {:.1}s, connected {:.1}s)",

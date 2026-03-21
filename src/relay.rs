@@ -1,7 +1,6 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::Instant;
 
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
@@ -36,7 +35,6 @@ pub fn spawn_backend_relay(
             loop {
                 match backend_socket.recv_from(&mut buf).await {
                     Ok((len, from)) => {
-                        let recv_time = Instant::now();
                         if from != expected_backend {
                             tracing::debug!(
                                 "Dropping packet from unexpected source {} on relay for {}",
@@ -108,7 +106,6 @@ pub fn spawn_backend_relay(
                             );
                             break;
                         }
-                        metrics::histogram!("packet_relay_seconds", "direction" => "backend_to_client").record(recv_time.elapsed().as_secs_f64());
                         metrics::counter!("packets_relayed_total", "direction" => "backend_to_client").increment(1);
                         metrics::counter!("bytes_relayed_total", "direction" => "backend_to_client").increment(len as u64);
                     }

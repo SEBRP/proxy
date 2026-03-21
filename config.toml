@@ -33,6 +33,11 @@ health_check_failures = 3
 # Set to 0 to disable rate limiting.
 rate_limit_per_ip = 3
 
+# How long (in seconds) a transfer intent stays valid after the proxy
+# sends the retry command. The client must reconnect within this window
+# to be routed to the target backend.
+transfer_intent_ttl = 15
+
 # HTTP address for Prometheus /metrics endpoint.
 # Omit or comment out to disable metrics export.
 # metrics_bind = "0.0.0.0:9100"

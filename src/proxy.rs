@@ -26,8 +26,6 @@ use crate::steam_auth::SteamAuthHandle;
 /// Prevents trivially spoofed C2S_CONNECT from triggering the reject popup.
 const OFFLINE_CHALLENGE_TTL: Duration = Duration::from_secs(30);
 
-/// Transfer intents expire after this duration if the client never reconnects.
-const TRANSFER_INTENT_TTL: Duration = Duration::from_secs(15);
 
 /// (server_challenge, client_challenge, issued_at)
 type PendingChallenges = Arc<DashMap<IpAddr, (i32, i32, Instant)>>;
@@ -106,11 +104,13 @@ impl Proxy {
 
         let pc = self.pending_challenges.clone();
         let sessions_for_cleanup = self.sessions.clone();
+        let config_for_cleanup = self.config.clone();
         join_set.spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 pc.retain(|_, (_, _, issued_at)| issued_at.elapsed() < OFFLINE_CHALLENGE_TTL);
-                sessions_for_cleanup.expire_transfer_intents(TRANSFER_INTENT_TTL);
+                let ttl = Duration::from_secs(config_for_cleanup.load().proxy.transfer_intent_ttl);
+                sessions_for_cleanup.expire_transfer_intents(ttl);
             }
         });
 
@@ -162,12 +162,11 @@ impl Proxy {
 
         loop {
             let (len, src_addr) = listener.recv_from(&mut buf).await?;
-            let recv_time = Instant::now();
             let data = &mut buf[..len];
 
             // ── Known client ───────────────────────────────────────────────────
             if sessions.contains(&src_addr) {
-                if sessions.is_transferring(&src_addr) {
+                if sessions.is_pending_retry(&src_addr) {
                     if sniff_disconnect(data) {
                         info!("Client {} disconnected during transfer", src_addr,);
                         if let Some(backend_socket) = sessions.get_backend_socket(&src_addr) {
@@ -176,7 +175,7 @@ impl Proxy {
                             }
                         }
                         sessions.remove(&src_addr);
-                        metrics::counter!("disconnects_total", "reason" => "client_mid_transfer")
+                        metrics::counter!("disconnects_total", "reason" => "transfer")
                             .increment(1);
                         continue;
                     }
@@ -266,7 +265,6 @@ impl Proxy {
                         let send_buf = pw_injected.as_deref().unwrap_or(data);
                         backend_socket.send_to(send_buf, backend_addr).await?;
                         sessions.touch(&src_addr);
-                        metrics::histogram!("packet_relay_seconds", "direction" => "client_to_backend").record(recv_time.elapsed().as_secs_f64());
                         metrics::counter!("packets_relayed_total", "direction" => "client_to_backend").increment(1);
                         metrics::counter!("bytes_relayed_total", "direction" => "client_to_backend").increment(send_buf.len() as u64);
                     }
@@ -409,13 +407,16 @@ impl Proxy {
             let cfg = config.load();
 
             // Check if this client has a pending transfer intent.
-            let target_server = if let Some(target_name) =
-                sessions.take_transfer_intent(src_addr.ip(), TRANSFER_INTENT_TTL)
+            let intent_ttl = Duration::from_secs(cfg.proxy.transfer_intent_ttl);
+            let target_server = if let Some((target_name, switch_time)) =
+                sessions.take_transfer_intent(src_addr.ip(), intent_ttl)
             {
                 info!(
-                    "Transfer intent found for {} → {}",
-                    src_addr, target_name
+                    "Transfer intent found for {} → {} (switch time: {:.1}s)",
+                    src_addr, target_name, switch_time.as_secs_f64()
                 );
+                metrics::counter!("transfer_intents_consumed_total", "target" => target_name.clone()).increment(1);
+                metrics::histogram!("transfer_switch_seconds", "target" => target_name.clone()).record(switch_time.as_secs_f64());
                 cfg.servers.iter().find(|s| s.name == target_name)
             } else {
                 None
@@ -527,7 +528,6 @@ impl Proxy {
         data: &[u8],
         querier: SocketAddr,
     ) {
-        let start = Instant::now();
         let cfg = config.load();
         let default_server = cfg.default_server();
         let backend_addr = default_server.socket_addr();
@@ -553,7 +553,7 @@ impl Proxy {
                 if let Err(e) = listener.send_to(&resp_buf[..len], querier).await {
                     debug!("Failed to relay query response to {}: {}", querier, e);
                 }
-                metrics::histogram!("query_relay_seconds").record(start.elapsed().as_secs_f64());
+                metrics::counter!("queries_relayed_total").increment(1);
             }
             Ok(Err(e)) => {
                 debug!("Query relay recv error: {}", e);

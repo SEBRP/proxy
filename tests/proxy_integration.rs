@@ -277,7 +277,7 @@ async fn session_timeout_reaping() {
 
     // Wait, then reap with a very short timeout
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let expired = sessions.expire_inactive(Duration::from_millis(10));
+    let expired = sessions.expire_inactive(Duration::from_millis(10), Duration::from_millis(10));
     assert_eq!(expired.len(), 1);
     assert_eq!(sessions.active_count(), 0);
 
@@ -305,7 +305,7 @@ async fn reconnect_after_reap() {
 
     // Reap
     tokio::time::sleep(Duration::from_millis(50)).await;
-    sessions.expire_inactive(Duration::from_millis(10));
+    sessions.expire_inactive(Duration::from_millis(10), Duration::from_millis(10));
     assert_eq!(sessions.active_count(), 0);
 
     // Reconnect (same client socket) — should get a NEW session + new port
