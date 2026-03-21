@@ -1,5 +1,7 @@
 # sv-proxy
 
+> This Project will be open-sourced. For this we will create an separate repository which then will hold the normal proxy version. In this Repository will the SEBRP-Specific Version of the Proxy be developed.
+
 A transparent UDP proxy for the Source Engine (Garry's Mod) that aims to enable seamless player transfers between backend SRCDS instances. The intended player experience is a map-change loading screen instead of a full disconnect and reconnect.
 
 > **Status:** Proxy relay, session management, Steam server browser registration, and health checking are implemented and validated in production. The proxy shows up in the Steam server browser via direct Steamworks SDK integration. Player transfers (signon reset, OOB handshake, sequence translation) are implemented but **not yet tested end-to-end** — client-side behavior during a proxy-initiated transfer has not been observed. Auth ticket reuse across backends has **not been tested**.
