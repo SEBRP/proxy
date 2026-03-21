@@ -75,8 +75,10 @@ async fn main() -> Result<()> {
         let mut interval = tokio::time::interval(Duration::from_secs(10));
         loop {
             interval.tick().await;
-            let timeout = Duration::from_secs(reaper_config.load().proxy.session_timeout);
-            let expired = reaper_sessions.expire_inactive(timeout);
+            let cfg = reaper_config.load();
+            let timeout = Duration::from_secs(cfg.proxy.session_timeout);
+            let transfer_timeout = Duration::from_secs(cfg.proxy.transfer_intent_ttl);
+            let expired = reaper_sessions.expire_inactive(timeout, transfer_timeout);
             if !expired.is_empty() {
                 tracing::info!("Reaped {} inactive session(s)", expired.len());
                 metrics::counter!("sessions_reaped_total").increment(expired.len() as u64);

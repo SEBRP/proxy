@@ -178,11 +178,11 @@ async fn disconnect_backend_clients(
     let reason = format!("Server '{}' stopped responding", backend_name);
 
     for client_addr in &clients {
-        // Don't kill sessions mid-transfer — the transfer engine is
-        // moving them to a different backend anyway.
-        if sessions.is_transferring(client_addr) {
+        // Don't kill sessions mid-transfer — the client is reconnecting
+        // to a different backend via the retry flow.
+        if sessions.is_pending_retry(client_addr) {
             tracing::debug!(
-                "Skipping mid-transfer session {} during backend disconnect",
+                "Skipping pending-retry session {} during backend disconnect",
                 client_addr
             );
             continue;
