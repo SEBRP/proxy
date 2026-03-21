@@ -1,13 +1,11 @@
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use dashmap::DashMap;
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
-
-use crate::protocol::SeqTranslator;
 
 pub(crate) type SessionId = SocketAddr;
 
@@ -22,13 +20,16 @@ pub struct Session {
 
     pub last_backend_seq: Arc<AtomicU32>,
     pub last_client_seq: Arc<AtomicU32>,
-    pub cached_connect_payload: Arc<Mutex<Option<Vec<u8>>>>,
-    pub seq_translator: Arc<Mutex<SeqTranslator>>,
     pub transferring: Arc<AtomicBool>,
     /// The netchannel challenge the client expects.  Captured from the
     /// first relayed channel packet with the CHALLENGE flag set.
     /// Zero means "not yet captured".
     pub channel_challenge: Arc<AtomicU32>,
+    /// Set after injecting the `retry` packet into the client stream.
+    /// While true, the proxy applies a +1/-1 seq/ack fixup to compensate
+    /// for the packet the backend doesn't know about.  Cleared when the
+    /// session is torn down by the client's disconnect.
+    pub pending_retry: Arc<AtomicBool>,
 }
 
 impl Session {
@@ -40,6 +41,7 @@ impl Session {
         relay_task: JoinHandle<()>,
         last_backend_seq: Arc<AtomicU32>,
         channel_challenge: Arc<AtomicU32>,
+        pending_retry: Arc<AtomicBool>,
     ) -> Self {
         let now = Instant::now();
         Self {
@@ -52,10 +54,9 @@ impl Session {
             last_activity: now,
             last_backend_seq,
             last_client_seq: Arc::new(AtomicU32::new(0)),
-            cached_connect_payload: Arc::new(Mutex::new(None)),
-            seq_translator: Arc::new(Mutex::new(SeqTranslator::ZERO)),
             transferring: Arc::new(AtomicBool::new(false)),
             channel_challenge,
+            pending_retry,
         }
     }
 }
@@ -79,10 +80,21 @@ impl std::fmt::Debug for Session {
     }
 }
 
+/// A pending transfer intent: route a reconnecting client to a specific backend.
+#[derive(Debug, Clone)]
+pub struct TransferIntent {
+    pub target_server_name: String,
+    pub created_at: Instant,
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionStore {
     inner: Arc<DashMap<SessionId, Session>>,
     total_created: Arc<AtomicU64>,
+    /// Maps client IP → target backend for reconnecting clients.
+    /// Keyed by IP (not IP:port) because the client port changes on reconnect.
+    /// Cleared after use or after expiry.
+    transfer_intents: Arc<DashMap<std::net::IpAddr, TransferIntent>>,
 }
 
 impl SessionStore {
@@ -90,6 +102,7 @@ impl SessionStore {
         Self {
             inner: Arc::new(DashMap::new()),
             total_created: Arc::new(AtomicU64::new(0)),
+            transfer_intents: Arc::new(DashMap::new()),
         }
     }
 
@@ -166,36 +179,50 @@ impl SessionStore {
             .unwrap_or(0)
     }
 
-    /// # Panics
-    /// Panics if the `cached_connect_payload` mutex is poisoned.
-    pub fn set_cached_connect(&self, client_addr: &SocketAddr, payload: Vec<u8>) {
+    pub fn set_pending_retry(&self, client_addr: &SocketAddr, pending: bool) {
         if let Some(session) = self.inner.get(client_addr) {
-            *session.cached_connect_payload.lock().unwrap() = Some(payload);
+            session.pending_retry.store(pending, Ordering::Release);
         }
     }
 
-    /// # Panics
-    /// Panics if the `seq_translator` mutex is poisoned.
-    pub fn complete_transfer(
+    pub fn is_pending_retry(&self, client_addr: &SocketAddr) -> bool {
+        self.inner
+            .get(client_addr)
+            .map(|s| s.pending_retry.load(Ordering::Acquire))
+            .unwrap_or(false)
+    }
+
+    /// Store a transfer intent: when a client reconnects from this IP,
+    /// route them to `target_server_name` instead of the default.
+    pub fn set_transfer_intent(&self, client_ip: std::net::IpAddr, target_server_name: String) {
+        self.transfer_intents.insert(
+            client_ip,
+            TransferIntent {
+                target_server_name,
+                created_at: Instant::now(),
+            },
+        );
+    }
+
+    /// Consume a transfer intent for this IP.  Returns the target server
+    /// name if one was pending and hasn't expired.
+    pub fn take_transfer_intent(
         &self,
-        client_addr: &SocketAddr,
-        new_backend_addr: SocketAddr,
-        new_backend_name: String,
-        new_backend_socket: Arc<UdpSocket>,
-        new_relay_task: JoinHandle<()>,
-        new_translator: SeqTranslator,
-    ) {
-        if let Some(mut session) = self.inner.get_mut(client_addr) {
-            // Old relay_task was already aborted in abort_relay() — no double-abort.
-            session.relay_task = new_relay_task;
-            session.backend_addr = new_backend_addr;
-            session.backend_name = new_backend_name;
-            session.backend_socket = new_backend_socket;
-            *session.seq_translator.lock().unwrap() = new_translator;
-            session.transferring.store(false, Ordering::Release);
-            session.last_activity = Instant::now();
+        client_ip: std::net::IpAddr,
+        max_age: std::time::Duration,
+    ) -> Option<String> {
+        let (_, intent) = self.transfer_intents.remove(&client_ip)?;
+        if intent.created_at.elapsed() < max_age {
+            Some(intent.target_server_name)
+        } else {
+            None
         }
-        self.update_gauges();
+    }
+
+    /// Remove expired transfer intents.
+    pub fn expire_transfer_intents(&self, max_age: std::time::Duration) {
+        self.transfer_intents
+            .retain(|_, intent| intent.created_at.elapsed() < max_age);
     }
 
     pub fn remove(&self, client_addr: &SocketAddr) -> Option<Session> {

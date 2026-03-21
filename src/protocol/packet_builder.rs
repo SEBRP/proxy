@@ -46,60 +46,6 @@ fn build_channel_packet(
     packet
 }
 
-/// Resets the client to SIGNONSTATE_CONNECTED, triggering the loading
-/// screen so we can handshake with a new backend behind the scenes.
-///
-/// When `challenge != 0`, the CHALLENGE flag is set and the 4-byte
-/// challenge value is included so the client doesn't silently drop the
-/// packet.
-///
-/// Src: engine/baseclientstate.cpp CBaseClientState::SetSignonState
-///      engine/net_chan.cpp CNetChan::ProcessPacketHeader (challenge)
-pub fn build_signon_reset(out_seq: u32, in_ack: u32, challenge: u32) -> Vec<u8> {
-    let mut bits = BitWriter::new();
-    bits.write_bits(NetMessage::SignonState as u32, NETMSG_TYPE_BITS);
-    bits.write_bits(SignonState::Connected as u32, 8);
-    // -1 tells the client to accept any server_count.
-    bits.write_bits((-1i32) as u32, 32);
-
-    build_channel_packet(out_seq, in_ack, challenge, &bits.finish())
-}
-
-/// The backend cross-checks client_challenge between A2S_GETCHALLENGE
-/// and C2S_CONNECT; a mismatch causes GameUI_ServerRejectBadChallenge.
-/// Src: engine/baseserver.cpp CBaseServer::ConnectClient
-///      engine/baseclientstate.cpp CBaseClientState::CheckForResend
-pub fn build_challenge_request(client_challenge: i32) -> Vec<u8> {
-    // A2S_GETCHALLENGE layout: OOB(4) + type(1) + client_challenge(4) + padding_string
-    let mut pkt = Vec::with_capacity(20);
-    pkt.extend_from_slice(&OOB_HEADER);
-    pkt.push(OobType::A2sGetChallenge as u8);
-    pkt.extend_from_slice(&client_challenge.to_le_bytes());
-    pkt.extend_from_slice(b"0000000000\0");
-    pkt
-}
-
-/// Stamps a fresh server_challenge into the cached C2S_CONNECT payload
-/// so the backend accepts it after a transfer.
-pub fn build_connect_with_challenge(
-    cached_connect_payload: &[u8],
-    new_challenge: i32,
-) -> Option<Vec<u8>> {
-    if cached_connect_payload.len() < CONNECT_CHALLENGE_OFFSET + 4 {
-        return None;
-    }
-
-    let mut payload = cached_connect_payload.to_vec();
-    payload[CONNECT_CHALLENGE_OFFSET..CONNECT_CHALLENGE_OFFSET + 4]
-        .copy_from_slice(&new_challenge.to_le_bytes());
-
-    let mut pkt = Vec::with_capacity(5 + payload.len());
-    pkt.extend_from_slice(&OOB_HEADER);
-    pkt.push(OobType::C2sConnect as u8);
-    pkt.extend_from_slice(&payload);
-    Some(pkt)
-}
-
 pub fn build_oob_reject_with_challenge(server_challenge: i32, reason: &str) -> Vec<u8> {
     let mut pkt = Vec::with_capacity(9 + reason.len() + 1);
     pkt.extend_from_slice(&OOB_HEADER);
@@ -198,6 +144,22 @@ pub fn build_a2s_info_response(
     pkt.push(EDF_PORT);
     pkt.extend_from_slice(&port.to_le_bytes());
     pkt
+}
+
+/// Crafts a channel packet containing `NET_StringCmd("retry")`.
+/// The client executes `retry`, triggering a full Disconnect() → reconnect
+/// cycle which generates a fresh Steam auth ticket.
+///
+/// Src: engine/net_chan.cpp CNetChan::ProcessMessages (StringCmd handler)
+pub fn build_retry_command(out_seq: u32, in_ack: u32, challenge: u32) -> Vec<u8> {
+    let mut bits = BitWriter::new();
+    bits.write_bits(NetMessage::StringCmd as u32, NETMSG_TYPE_BITS);
+    for &b in b"retry" {
+        bits.write_bits(b as u32, 8);
+    }
+    bits.write_bits(0, 8); // NUL terminator
+
+    build_channel_packet(out_seq, in_ack, challenge, &bits.finish())
 }
 
 pub fn build_channel_disconnect(

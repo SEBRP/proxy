@@ -25,12 +25,9 @@ pub const S2C_MAGICVERSION: i32 = 0x5A4F4933_u32 as i32;
 //
 //  Offset 0: protocol_version  (i32)
 //  Offset 4: auth_protocol     (i32)
-//  Offset 8: server_challenge   (i32)   ← CONNECT_CHALLENGE_OFFSET
+//  Offset 8: server_challenge   (i32)
 //  Offset 12: client_challenge  (i32)
 //  Offset 16: name\0 password\0 …       ← CONNECT_STRINGS_OFFSET
-
-/// Byte offset of server_challenge inside a C2S_CONNECT payload.
-pub const CONNECT_CHALLENGE_OFFSET: usize = 8;
 
 /// Byte offset past the four i32 fixed fields where the NUL-terminated
 /// name and password strings begin.
@@ -162,37 +159,6 @@ impl TryFrom<u8> for NetMessage {
 /// Source Engine packs net message types into 6 bits.
 /// Src: engine/net_chan.cpp CNetChan::ProcessMessages
 pub const NETMSG_TYPE_BITS: u32 = 6;
-
-// ── Signon states ───────────────────────────────────────────────────
-// Src: public/const.h SIGNONSTATE_* in Source SDK 2013
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum SignonState {
-    None = 0,
-    Challenge = 1,
-    Connected = 2,
-    New = 3,
-    Prespawn = 4,
-    Spawn = 5,
-    Full = 6,
-}
-
-impl TryFrom<u8> for SignonState {
-    type Error = u8;
-    fn try_from(b: u8) -> Result<Self, u8> {
-        match b {
-            0 => Ok(Self::None),
-            1 => Ok(Self::Challenge),
-            2 => Ok(Self::Connected),
-            3 => Ok(Self::New),
-            4 => Ok(Self::Prespawn),
-            5 => Ok(Self::Spawn),
-            6 => Ok(Self::Full),
-            other => Err(other),
-        }
-    }
-}
 
 // ── Channel packet flags ────────────────────────────────────────────
 // Src: engine/net_chan.h PACKET_FLAG_* in Source SDK 2013

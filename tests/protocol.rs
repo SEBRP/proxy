@@ -32,151 +32,14 @@ fn seq_read_write() {
 }
 
 #[test]
-fn translator_identity() {
-    let t = SeqTranslator::ZERO;
-    assert!(t.is_identity());
-
-    let mut pkt = [0u8; 16];
-    write_seq(&mut pkt, 100);
-    write_ack(&mut pkt, 200);
-    t.translate_to_client(&mut pkt);
-    t.translate_to_backend(&mut pkt);
-    assert_eq!(read_seq(&pkt), 100);
-    assert_eq!(read_ack(&pkt), 200);
-}
-
-#[test]
-fn translator_offset() {
-    let t = SeqTranslator::new(5000, 5000);
-
-    let mut pkt = vec![0u8; 16];
-    write_seq(&mut pkt, 1);
-    write_ack(&mut pkt, 50);
-    pkt[8] = 0x00;
-    t.translate_to_client(&mut pkt);
-    assert_eq!(read_seq(&pkt), 5001);
-    assert_eq!(read_ack(&pkt), 50);
-
-    let mut pkt = vec![0u8; 16];
-    write_seq(&mut pkt, 500);
-    write_ack(&mut pkt, 5001);
-    pkt[8] = 0x00;
-    t.translate_to_backend(&mut pkt);
-    assert_eq!(read_seq(&pkt), 500);
-    assert_eq!(read_ack(&pkt), 1);
-}
-
-#[test]
-fn translator_wrapping() {
-    let t = SeqTranslator::new(u32::MAX - 10, u32::MAX - 10);
-
-    let mut pkt = vec![0u8; 16];
-    write_seq(&mut pkt, 20);
-    pkt[8] = 0x00;
-    t.translate_to_client(&mut pkt);
-    assert_eq!(read_seq(&pkt), 20_u32.wrapping_add(u32::MAX - 10));
-}
-
-#[test]
-fn translator_skips_oob() {
-    let t = SeqTranslator::new(5000, 5000);
-    let mut oob = vec![0xFF, 0xFF, 0xFF, 0xFF, b'q', 0, 0, 0, 0, 0, 0, 0, 0];
-    let original = oob.clone();
-    t.translate_to_client(&mut oob);
-    assert_eq!(oob, original, "OOB packets must not be modified");
-}
-
-#[test]
-fn translator_challenge_swap_to_client() {
-    // Non-RELIABLE packet with CHALLENGE flag: challenge at byte 9..13
-    let old_chal: u32 = 0xAAAAAAAA;
-    let new_chal: u32 = 0xBBBBBBBB;
-    let t = SeqTranslator::new_with_challenge(100, 100, old_chal, new_chal);
-
-    let mut pkt = vec![0u8; 20];
-    write_seq(&mut pkt, 5);
-    write_ack(&mut pkt, 10);
-    pkt[8] = PacketFlags::CHALLENGE.bits(); // 0x20
-    pkt[9..13].copy_from_slice(&new_chal.to_le_bytes());
-    pkt[13] = 0x03; // payload (e.g. net_Tick)
-
-    t.translate_to_client(&mut pkt);
-
-    // seq should be offset
-    assert_eq!(read_seq(&pkt), 105);
-    // challenge should be swapped from backend → client
-    assert_eq!(u32::from_le_bytes(pkt[9..13].try_into().unwrap()), old_chal);
-    // payload untouched
-    assert_eq!(pkt[13], 0x03);
-}
-
-#[test]
-fn translator_challenge_swap_to_backend() {
-    let old_chal: u32 = 0xAAAAAAAA;
-    let new_chal: u32 = 0xBBBBBBBB;
-    let t = SeqTranslator::new_with_challenge(100, 100, old_chal, new_chal);
-
-    let mut pkt = vec![0u8; 20];
-    write_seq(&mut pkt, 500);
-    write_ack(&mut pkt, 200);
-    pkt[8] = PacketFlags::CHALLENGE.bits();
-    pkt[9..13].copy_from_slice(&old_chal.to_le_bytes());
-
-    t.translate_to_backend(&mut pkt);
-
-    // ack should be offset
-    assert_eq!(read_ack(&pkt), 100);
-    // challenge should be swapped from client → backend
-    assert_eq!(u32::from_le_bytes(pkt[9..13].try_into().unwrap()), new_chal);
-}
-
-#[test]
-fn translator_challenge_swap_with_choke() {
-    // CHOKE|CHALLENGE: choked_count at byte 9, challenge at byte 10..14
-    let old_chal: u32 = 0x12345678;
-    let new_chal: u32 = 0xDEADBEEF;
-    let t = SeqTranslator::new_with_challenge(0, 0, old_chal, new_chal);
-
-    let mut pkt = vec![0u8; 20];
-    write_seq(&mut pkt, 1);
-    write_ack(&mut pkt, 1);
-    pkt[8] = (PacketFlags::CHOKED | PacketFlags::CHALLENGE).bits();
-    pkt[9] = 0x02; // choked count
-    pkt[10..14].copy_from_slice(&new_chal.to_le_bytes());
-
-    t.translate_to_client(&mut pkt);
-
-    // challenge swapped, choked count preserved
-    assert_eq!(pkt[9], 0x02);
-    assert_eq!(u32::from_le_bytes(pkt[10..14].try_into().unwrap()), old_chal);
-}
-
-#[test]
-fn translator_no_swap_when_challenges_equal() {
-    let chal: u32 = 0xAAAAAAAA;
-    let t = SeqTranslator::new_with_challenge(100, 100, chal, chal);
-
-    let mut pkt = vec![0u8; 20];
-    write_seq(&mut pkt, 5);
-    write_ack(&mut pkt, 10);
-    pkt[8] = PacketFlags::CHALLENGE.bits();
-    pkt[9..13].copy_from_slice(&chal.to_le_bytes());
-
-    t.translate_to_client(&mut pkt);
-
-    // seq offset but challenge unchanged
-    assert_eq!(read_seq(&pkt), 105);
-    assert_eq!(u32::from_le_bytes(pkt[9..13].try_into().unwrap()), chal);
-}
-
-#[test]
 fn read_channel_challenge_simple() {
     use sv_proxy::protocol::read_channel_challenge;
     let mut pkt = vec![0u8; 20];
     write_seq(&mut pkt, 1);
     write_ack(&mut pkt, 1);
     pkt[8] = PacketFlags::CHALLENGE.bits();
-    pkt[9..13].copy_from_slice(&0xCAFEBABEu32.to_le_bytes());
+    // challenge sits at byte 12 (after seq:4 + ack:4 + flags:1 + checksum:2 + relState:1)
+    pkt[12..16].copy_from_slice(&0xCAFEBABEu32.to_le_bytes());
 
     assert_eq!(read_channel_challenge(&pkt), Some(0xCAFEBABE));
 }
@@ -193,58 +56,41 @@ fn read_channel_challenge_no_flag() {
 }
 
 #[test]
-fn bit_writer_signon_reset() {
+fn bit_writer_retry_command() {
     let mut w = BitWriter::new();
-    w.write_bits(NetMessage::SignonState as u32, NETMSG_TYPE_BITS);
-    w.write_bits(SignonState::Connected as u32, 8);
-    w.write_bits((-1i32) as u32, 32);
+    w.write_bits(NetMessage::StringCmd as u32, NETMSG_TYPE_BITS);
+    for &b in b"retry" {
+        w.write_bits(b as u32, 8);
+    }
+    w.write_bits(0, 8); // NUL terminator
 
-    assert_eq!(w.bit_len(), 46);
+    // 6 bits (type) + 5*8 bits (string) + 8 bits (NUL) = 54 bits = 7 bytes
+    assert_eq!(w.bit_len(), 54);
     let bytes = w.finish();
-    assert_eq!(bytes.len(), 6);
+    assert_eq!(bytes.len(), 7);
 
-    assert_eq!(bytes[0], 0x86);
-    assert_eq!(bytes[1], 0xC0);
-    assert_eq!(bytes[2], 0xFF);
-    assert_eq!(bytes[3], 0xFF);
-    assert_eq!(bytes[4], 0xFF);
-    assert_eq!(bytes[5], 0x3F);
+    // First byte: StringCmd (4) in 6 bits = 0b000100 = 0x04,
+    // plus the first 2 bits of 'r' (0x72 = 0b01110010) → bits 0,1 = 0b10
+    // Combined: 0b10_000100 = 0x84
+    assert_eq!(bytes[0], 0x04 | (0x72 << 6));
 }
 
 #[test]
-fn signon_reset_packet_no_challenge() {
-    let pkt = build_signon_reset(1000, 999, 0);
-    assert_eq!(pkt.len(), 15);
+fn retry_command_packet_no_challenge() {
+    let pkt = build_retry_command(1000, 999, 0);
     assert_eq!(read_seq(&pkt), 1000);
     assert_eq!(read_ack(&pkt), 999);
-    assert_eq!(pkt[8], 0x00);
-    assert_eq!(pkt[9], 0x86);
+    assert_eq!(pkt[8], 0x00); // no challenge flag
+    assert!(matches!(classify(&pkt), Packet::Channel));
 }
 
 #[test]
-fn signon_reset_packet_with_challenge() {
-    let pkt = build_signon_reset(1000, 999, 0xDEADBEEF);
-    assert_eq!(pkt.len(), 19); // 15 + 4 (challenge)
+fn retry_command_packet_with_challenge() {
+    let pkt = build_retry_command(1000, 999, 0xDEADBEEF);
     assert_eq!(read_seq(&pkt), 1000);
     assert_eq!(read_ack(&pkt), 999);
     assert_eq!(pkt[8], PacketFlags::CHALLENGE.bits());
-    // challenge bytes at 9..13
-    assert_eq!(u32::from_le_bytes(pkt[9..13].try_into().unwrap()), 0xDEADBEEF);
-    // payload starts at 13
-    assert_eq!(pkt[13], 0x86);
-}
-
-#[test]
-fn challenge_request_format() {
-    let pkt = build_challenge_request(0);
-    assert!(matches!(
-        classify(&pkt),
-        Packet::Oob(OobType::A2sGetChallenge)
-    ));
-    assert_eq!(oob_type(&pkt), Some(OobType::A2sGetChallenge));
-    // The challenge request layout is: OOB_HEADER (4) + type (1) + client_challenge (4) + padding (11)
-    // The padding string is "000000000\0" (11 bytes)
-    assert_eq!(&pkt[10..20], b"000000000\0");
+    assert!(matches!(classify(&pkt), Packet::Channel));
 }
 
 #[test]
@@ -253,7 +99,7 @@ fn parse_challenge_with_magic() {
     let mut pkt = Vec::new();
     pkt.extend_from_slice(&OOB_HEADER);
     pkt.push(OobType::S2cChallenge as u8);
-    pkt.extend_from_slice(&S2C_MAGICVERSION.to_le_bytes());
+    pkt.extend_from_slice(&0x5A4F4933_i32.to_le_bytes()); // S2C_MAGICVERSION
     pkt.extend_from_slice(&12345i32.to_le_bytes());
     pkt.extend_from_slice(&[0; 16]);
 
@@ -273,7 +119,7 @@ fn parse_challenge_legacy() {
 }
 
 #[test]
-fn connect_payload_extraction_and_rebuild() {
+fn connect_payload_extraction() {
     let mut connect = Vec::new();
     connect.extend_from_slice(&OOB_HEADER);
     connect.push(OobType::C2sConnect as u8);
@@ -286,19 +132,8 @@ fn connect_payload_extraction_and_rebuild() {
 
     let payload = extract_connect_payload(&connect).unwrap();
     assert_eq!(payload.len(), connect.len() - 5);
-
-    let rebuilt = build_connect_with_challenge(&payload, 55555).unwrap();
-    assert!(matches!(
-        classify(&rebuilt),
-        Packet::Oob(OobType::C2sConnect)
-    ));
-    assert_eq!(oob_type(&rebuilt), Some(OobType::C2sConnect));
-
-    // Challenge sits at byte offset 8 within the connect payload
-    let new_payload = &rebuilt[5..];
-    let new_challenge = i32::from_le_bytes(new_payload[8..12].try_into().unwrap());
-    assert_eq!(new_challenge, 55555);
-    assert_eq!(&new_payload[..4], &24i32.to_le_bytes());
+    // protocol_version at start of payload
+    assert_eq!(&payload[..4], &24i32.to_le_bytes());
 }
 
 #[test]
@@ -323,24 +158,26 @@ fn connection_accepted_rejected() {
     assert_eq!(rejection_reason(&rejected).unwrap(), "Server full");
 }
 
+/// Use build_channel_disconnect to produce a proper disconnect packet.
 #[test]
 fn sniff_disconnect_unreliable() {
-    let mut pkt = vec![0u8; 16];
-    pkt[0..4].copy_from_slice(&100u32.to_le_bytes());
-    pkt[4..8].copy_from_slice(&99u32.to_le_bytes());
-    pkt[8] = 0x00;
-    pkt[9] = 0x01;
+    let pkt = build_channel_disconnect(100, 99, "Bye", 0);
     assert!(sniff_disconnect(&pkt));
 }
 
 #[test]
 fn sniff_disconnect_choked_not_false_positive() {
+    // Hand-build a packet where choked count byte happens to equal 1 (NET_DISCONNECT).
+    // sniff_disconnect must not mistake the choked count for a message type.
+    // Layout: seq(4) + ack(4) + flags(1) + checksum(2) + relState(1) + chokedCount(1) + payload
     let mut pkt = vec![0u8; 16];
     pkt[0..4].copy_from_slice(&100u32.to_le_bytes());
     pkt[4..8].copy_from_slice(&99u32.to_le_bytes());
     pkt[8] = PacketFlags::CHOKED.bits();
-    pkt[9] = 0x01;
-    pkt[10] = 0x03;
+    // bytes 9-10: checksum (irrelevant for sniff_disconnect)
+    // byte 11: relState
+    pkt[12] = 0x01; // choked count — looks like disconnect type but shouldn't be matched
+    pkt[13] = 0x03; // actual payload — not disconnect
     assert!(
         !sniff_disconnect(&pkt),
         "Choked count of 1 must not be mistaken for NET_DISCONNECT"
@@ -349,17 +186,21 @@ fn sniff_disconnect_choked_not_false_positive() {
 
 #[test]
 fn sniff_disconnect_choked_real_disconnect() {
+    // Layout: seq(4) + ack(4) + flags(1) + checksum(2) + relState(1) + chokedCount(1) + payload
     let mut pkt = vec![0u8; 16];
     pkt[0..4].copy_from_slice(&100u32.to_le_bytes());
     pkt[4..8].copy_from_slice(&99u32.to_le_bytes());
     pkt[8] = PacketFlags::CHOKED.bits();
-    pkt[9] = 0x02;
-    pkt[10] = 0x01;
+    // bytes 9-10: checksum
+    // byte 11: relState
+    pkt[12] = 0x02; // choked count
+    pkt[13] = 0x01; // NET_DISCONNECT
     assert!(sniff_disconnect(&pkt));
 }
 
 #[test]
 fn sniff_disconnect_challenge_not_false_positive() {
+    // Real captured packet — too short or wrong layout for disconnect
     let pkt: Vec<u8> = vec![
         0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x20, 0xC1, 0x6D, 0x01, 0xFD, 0x23, 0xDA,
         0x71,
@@ -370,29 +211,29 @@ fn sniff_disconnect_challenge_not_false_positive() {
     );
 }
 
+/// Use build_channel_disconnect with a challenge to produce proper packet.
 #[test]
 fn sniff_disconnect_challenge_real_disconnect() {
-    let mut pkt = vec![0u8; 18];
-    pkt[0..4].copy_from_slice(&100u32.to_le_bytes());
-    pkt[4..8].copy_from_slice(&99u32.to_le_bytes());
-    pkt[8] = PacketFlags::CHALLENGE.bits();
-    pkt[9..13].copy_from_slice(&[0xAB, 0xCD, 0xEF, 0x12]);
-    pkt[13] = 0x01;
+    let pkt = build_channel_disconnect(100, 99, "Bye", 0xABCDEF12);
     assert!(sniff_disconnect(&pkt));
 }
 
 #[test]
 fn sniff_disconnect_choked_and_challenge() {
-    let mut pkt = vec![0u8; 18];
+    // Layout: seq(4) + ack(4) + flags(1) + checksum(2) + relState(1) + chokedCount(1)
+    //         + challenge(4) + payload
+    let mut pkt = vec![0u8; 20];
     pkt[0..4].copy_from_slice(&100u32.to_le_bytes());
     pkt[4..8].copy_from_slice(&99u32.to_le_bytes());
     pkt[8] = (PacketFlags::CHOKED | PacketFlags::CHALLENGE).bits();
-    pkt[9] = 0x01;
-    pkt[10..14].copy_from_slice(&[0x01, 0x00, 0x00, 0x00]);
-    pkt[14] = 0x03;
+    // bytes 9-10: checksum
+    // byte 11: relState
+    pkt[12] = 0x01; // choked count
+    pkt[13..17].copy_from_slice(&[0x01, 0x00, 0x00, 0x00]); // challenge
+    pkt[17] = 0x03; // payload — not disconnect
     assert!(!sniff_disconnect(&pkt));
 
-    pkt[14] = 0x01;
+    pkt[17] = 0x01; // NET_DISCONNECT
     assert!(sniff_disconnect(&pkt));
 }
 
@@ -560,7 +401,6 @@ fn no_panic_on_empty_input() {
     assert_eq!(read_ack(empty), 0);
     assert_eq!(parse_challenge_response(empty), None);
     assert_eq!(extract_connect_payload(empty), None);
-    assert_eq!(build_connect_with_challenge(&[], 0), None);
     assert_eq!(rejection_reason(empty), None);
     assert!(!rewrite_info_port(&mut vec![], 27015));
 }
@@ -599,16 +439,6 @@ fn write_seq_ack_noop_on_short_buffer() {
     let mut buf6 = [0u8; 6];
     write_ack(&mut buf6, 0xDEADBEEF);
     assert_eq!(buf6, [0; 6], "too short for write_ack");
-}
-
-#[test]
-fn translator_noop_on_short_packets() {
-    let t = SeqTranslator::new(100, 100);
-    let mut short = [0u8; 4];
-    let original = short;
-    t.translate_to_client(&mut short);
-    t.translate_to_backend(&mut short);
-    assert_eq!(short, original);
 }
 
 #[test]

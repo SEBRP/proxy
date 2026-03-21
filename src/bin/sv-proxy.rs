@@ -87,14 +87,12 @@ async fn main() -> Result<()> {
                         .wrapping_add(1);
                     let in_ack = session.last_client_seq.load(Ordering::Relaxed);
                     let chal = session.channel_challenge.load(Ordering::Relaxed);
-                    let backend_chal = session.seq_translator.lock().unwrap().backend_challenge;
-
                     // Notify client
                     let pkt = build_channel_disconnect(out_seq, in_ack, "Timed out", chal);
                     let _ = reaper_listener.send_to(&pkt, *client_addr).await;
 
                     // Notify backend
-                    let backend_pkt = build_channel_disconnect(out_seq, 0, "Client timed out", backend_chal);
+                    let backend_pkt = build_channel_disconnect(out_seq, 0, "Client timed out", chal);
                     let _ = session
                         .backend_socket
                         .send_to(&backend_pkt, session.backend_addr)
@@ -230,8 +228,6 @@ async fn disconnect_all_clients(sessions: &SessionStore, listener: &Arc<UdpSocke
                 .wrapping_add(1);
             let in_ack = session.last_client_seq.load(Ordering::Relaxed);
             let chal = session.channel_challenge.load(Ordering::Relaxed);
-            let backend_chal = session.seq_translator.lock().unwrap().backend_challenge;
-
             // Notify client
             let pkt = build_channel_disconnect(out_seq, in_ack, reason, chal);
             let _ = listener.send_to(&pkt, *client_addr).await;
@@ -240,7 +236,7 @@ async fn disconnect_all_clients(sessions: &SessionStore, listener: &Arc<UdpSocke
             let backend_socket = session.backend_socket.clone();
             let backend_addr = session.backend_addr;
             drop(session);
-            let backend_pkt = build_channel_disconnect(out_seq, 0, reason, backend_chal);
+            let backend_pkt = build_channel_disconnect(out_seq, 0, reason, chal);
             let _ = backend_socket.send_to(&backend_pkt, backend_addr).await;
         }
         sessions.remove(client_addr);

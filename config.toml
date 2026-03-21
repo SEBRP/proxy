@@ -48,7 +48,7 @@ log_dir = "logs"
 
 [[server]]
 name = "lobby"
-address = "127.0.0.1:27016"
+address = "hive_1:27016"
 # If true, new players connect here by default
 default = true
 # Max players this backend can hold (proxy enforces, prevents overfill)
@@ -61,14 +61,14 @@ max_players = 32
 
 [[server]]
 name = "darkrp-1"
-address = "127.0.0.1:27017"
+address = "hive_2:27017"
 default = false
 max_players = 64
 # password = "secret"
 
 [[server]]
 name = "darkrp-2"
-address = "127.0.0.1:27018"
+address = "hive_3:27018"
 default = false
 max_players = 64
 # password = "secret"
