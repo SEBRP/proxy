@@ -1,0 +1,111 @@
+syntax = "proto3";
+
+package proxy;
+
+import "google/protobuf/empty.proto";
+
+// ─── Service ──────────────────────────────────────────────
+
+service ProxyService {
+  // Called once on connect. Returns initial full config.
+  rpc RegisterProxy(RegisterProxyRequest) returns (RegisterProxyResponse);
+
+  // Long-lived stream of config/event updates from the daemon.
+  rpc Subscribe(ProxySubscribeRequest) returns (stream ProxyEvent);
+
+  // Report a successfully connected player to the daemon.
+  rpc ReportClientConnect(ReportClientConnectRequest) returns (google.protobuf.Empty);
+}
+
+// ─── Register ─────────────────────────────────────────────
+
+message RegisterProxyRequest {
+  string proxy_id = 1;
+}
+
+message RegisterProxyResponse {
+  string      session_id = 1;
+  ProxyConfig config     = 2;
+}
+
+// ─── Config snapshot ──────────────────────────────────────
+
+message ProxyConfig {
+  repeated BackendServer servers       = 1;
+  repeated RoutingRule   routing_rules = 2;
+  string                 default_server_id  = 3;
+  string                 offline_message    = 4;
+}
+
+message BackendServer {
+  string server_id    = 1;
+  string address      = 2;
+  int32  max_players  = 3;
+  int32  player_count = 4;
+  int32  bot_count    = 5;
+  bool   online       = 6;
+  string password     = 7;
+}
+
+message RoutingRule {
+  string steam_id_64      = 1;
+  string target_server_id = 2;
+  int32  priority         = 3;
+  int64  ttl_seconds      = 4;  // 0 = permanent
+}
+
+// ─── Subscribe stream ─────────────────────────────────────
+
+message ProxySubscribeRequest {
+  string session_id = 1;
+}
+
+message ProxyEvent {
+  oneof event {
+    ServerStatusUpdate  server_status  = 1;
+    ServerConfigUpdate  server_config  = 2;
+    RoutingRulesUpdate  routing_rules  = 3;
+    FullConfigUpdate    full_config    = 4;
+    TransferCommand     transfer_cmd   = 5;
+  }
+}
+
+// Player/slot counts changed (online status may also change).
+message ServerStatusUpdate {
+  string server_id    = 1;
+  bool   online       = 2;
+  int32  player_count = 3;
+  int32  bot_count    = 4;
+  int32  max_players  = 5;
+}
+
+// Full server record changed (e.g. password rotated, address changed).
+message ServerConfigUpdate {
+  BackendServer server = 1;
+}
+
+// Routing rules replaced wholesale.
+message RoutingRulesUpdate {
+  repeated RoutingRule rules = 1;
+}
+
+// Full config snapshot (sent on daemon startup-ready or default server change).
+message FullConfigUpdate {
+  ProxyConfig config = 1;
+}
+
+// Daemon-initiated player transfer.
+message TransferCommand {
+  string steam_id_64      = 1;
+  string target_server_id = 2;
+}
+
+// ─── Report connect ───────────────────────────────────────
+
+message ReportClientConnectRequest {
+  string session_id        = 1;
+  string steam_id_64       = 2;
+  string client_ip         = 3;
+  uint32 client_port       = 4;
+  string backend_server_id = 5;
+}

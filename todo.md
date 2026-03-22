@@ -6,57 +6,21 @@
 
 ## Open
 
-### Transfer reliability
-
-- **Health checker can kill mid-transfer sessions** — `disconnect_backend_clients` in `health.rs` iterates all sessions for the offline backend and disconnects them, but doesn't check the `transferring` flag. If the old backend goes offline while a player is mid-transfer to a new backend, the health checker removes the session before the transfer completes → "Session disappeared during transfer". Fix: skip sessions where `session.transferring.load(Ordering::Relaxed)` is true, same guard `expire_inactive` already uses.
-
-- **No concurrent transfer guard** — `execute_transfer` doesn't check `is_transferring` at entry. If two transfer commands fire for the same client simultaneously, both abort the relay, both do OOB handshakes, both call `complete_transfer`. The first transfer's relay task becomes orphaned (never aborted, keeps running on old socket). Fix: bail early if `is_transferring(&client_addr)` is already true.
-
-- **Stuck transferring state on task cancellation** — If `execute_transfer` panics or gets cancelled after `set_transferring(true)` but before reaching `complete_transfer` or the error-path `sessions.remove()`, the session stays in `transferring=true` forever. `expire_inactive` skips transferring sessions, so the session becomes immortal. Fix: add a max transfer duration (e.g. 30s), after which `expire_inactive` or a dedicated reaper cleans it up.
-
-- **Stale auth ticket on long-lived sessions** — The cached `C2S_CONNECT` payload contains the Steam auth ticket from the original connection. Steam auth tickets have a limited lifetime. If a player has been connected for hours before a transfer, the replayed ticket may be rejected by the new backend's `BeginAuthSession()`. The proxy can't refresh it — only the client can generate a new one. This is a design limitation with no easy fix; worth monitoring in production for `S2C_REJECT` with auth-related reasons after transfers.
-
-### Transfer Player from one Server to another
-
-- when trying to transfer an player, these daemon logs show up
-2026-03-20 17:43:50.290  INFO Transfer 46.165.141.17:62897 → gmod-dev-2 (136.243.171.222:27055)
-2026-03-20 17:43:50.290 DEBUG Snapshot: backend_seq=214, client_seq=141, challenge=0x014073E3
-2026-03-20 17:43:50.290 DEBUG Sent disconnect to old backend 136.243.171.222:27050
-2026-03-20 17:43:50.328 DEBUG [w0] Dropping packet from 46.165.141.17:62897 during transfer (CHAN(seq=142, ack=213, flags=CHAL, 52 bytes))
-2026-03-20 17:43:50.380 DEBUG [w0] Dropping packet from 46.165.141.17:62897 during transfer (CHAN(seq=143, ack=214, flags=CHAL, 52 bytes))
-2026-03-20 17:43:50.392  INFO Sent signon reset to 46.165.141.17:62897 (seq=215, 3x)
-2026-03-20 17:43:50.392 DEBUG Transfer handshake: payload len=292, payload[0..16]=18 00 00 00 03 00 00 00 05 18 F1 5A 5A 31 09 07, client_challenge=0x0709315A (118042970)
-2026-03-20 17:43:50.392 DEBUG A2S_GETCHALLENGE raw (20 bytes): FF FF FF FF 71 5A 31 09 07 30 30 30 30 30 30 30 30 30 30 00
-2026-03-20 17:43:50.392 DEBUG Sent challenge request to 136.243.171.222:27055
-2026-03-20 17:43:50.437 DEBUG S2C_CHALLENGE raw (39 bytes): FF FF FF FF 41 33 49 4F 5A 76 71 A4 40 5A 31 09 07 03 00 00 00 00 00 16 58 8B D7 1D C0 40 01 01 30 30 30 30 30 30 00
-2026-03-20 17:43:50.437 DEBUG Received server_challenge=0x40A47176 (1084518774) from 136.243.171.222:27055
-2026-03-20 17:43:50.437 DEBUG C2S_CONNECT raw (297 bytes): FF FF FF FF 6B 18 00 00 00 03 00 00 00 76 71 A4 40 5A 31 09 07 E7 CD B0
-2026-03-20 17:43:50.437 DEBUG Sent connect packet to 136.243.171.222:27055
-2026-03-20 17:43:50.485  INFO Handshake acceptance: received OOB:S2C_CONNECTION(0x42, 20 bytes) from 136.243.171.222:27055
-2026-03-20 17:43:50.485 DEBUG Connection accepted by 136.243.171.222:27055
-2026-03-20 17:43:50.485  INFO OOB handshake with 136.243.171.222:27055 succeeded via :51654 (challenge=0x40A47176)
-2026-03-20 17:43:50.485 DEBUG New SeqTranslator(out+215, in-215, chal 0x014073E3→0x40A47176)
-2026-03-20 17:43:50.485  INFO Transfer complete: 46.165.141.17:62897 is now on gmod-dev-2 (136.243.171.222:27055)
-2026-03-20 17:43:50.485  INFO Transfer 46.165.141.17:62897 → gmod-dev-2 completed
-2026-03-20 17:43:50.485 DEBUG Relay task started for 46.165.141.17:62897 (backend 136.243.171.222:27055)
-2026-03-20 17:43:50.489  WARN Challenge swap: expected 0x014073E3 at bit 72, found 0x05057791 (flags=0x20, len=52)
-2026-03-20 17:43:50.546  WARN Challenge swap: expected 0x014073E3 at bit 72, found 0x05051E6E (flags=0x20, len=52)
-2026-03-20 17:43:50.574 DEBUG Backend → 46.165.141.17:62897: OOB:S2C_CONNECTION(0x42, 20 bytes)
-2026-03-20 17:43:50.574  WARN Challenge swap: expected 0x40A47176 at bit 72, found 0x760053B5 (flags=0x20, len=16)
-2026-03-20 17:43:50.597  WARN Challenge swap: expected 0x014073E3 at bit 72, found 0x0505CB2E (flags=0x20, len=52)
-2026-03-20 17:43:50.649  WARN Challenge swap: expected 0x014073E3 at bit 72, found 0x0505BA7F (flags=0x20, len=52)
-2026-03-20 17:43:51.574 DEBUG Backend → 46.165.141.17:62897: OOB:S2C_CONNECTION(0x42, 20 bytes)
-2026-03-20 17:43:51.574  WARN Challenge swap: expected 0x40A47176 at bit 72, found 0x760053B5 (flags=0x20, len=16)
-2026-03-20 17:43:51.629  WARN Challenge swap: expected 0x014073E3 at bit 72, found 0x05055966 (flags=0x20, len=52)
-2026-03-20 17:43:51.738  WARN Challenge swap: expected 0x014073E3 at bit 72, found 0x050505E4 (flags=0x20, len=52)
-- for the client it only says this after looking like the client is timing out
-Server connection timed out.
-Lost connection to server.
+- fix log scrolling, it just doesnt work
+- add metric for connection time of clients, show for currently connected & mean over last day or so in grafana
+- remove the simple Total Session Count, it doesnt add any value (shown in tui top & perhaps metrics?)
+- make proxy also send the sv_location so the flag is shown in the server list aswell as the sv_loadingurl (https://www.porn-hub.at/sleekloadl/) so the client sees it
 
 ---
 
+## Later
+
+- if proxy is full / capped at max_players, send rejection with message and info to try another proxy entry if we have multiple
+
 ## Done
 
+- [x] **Initial Implementation** — Basic proxying of client connections to backends, with health checks and a TUI dashboard.
+- [x] **Transfer Implementation** — Seamless in-session transfers between backends using the retry concommand, with full OOB handshake and signon reset. The most complex part of the project, involving intricate protocol handling and edge cases.
 - [x] **Rejection if no Backend Online** - If no backends are online when a client attempts to connect, the proxy immediately responds with an OOB challenge containing a custom "offline" reason code. The client shows "Server is currently offline" instead of hanging or showing a generic timeout.
 - [x] **Audit cleanup — remove unused deps** — Removed `thiserror` and `chrono` from Cargo.toml (never imported).
 - [x] **Audit cleanup — remove dead code** — Removed `build_oob_reject()` (only `_with_challenge` variant used), `SessionStore::transfer()` (incomplete version that didn't swap socket/relay/translator, only used in one test), and the test that called it.
