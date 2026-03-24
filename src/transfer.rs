@@ -66,9 +66,9 @@ impl TransferEngine {
                 .sessions
                 .get_session(&client_addr)
                 .context("Session not found for client")?;
-            let backend_seq = session.last_backend_seq.load(Ordering::Acquire);
-            let client_seq = session.last_client_seq.load(Ordering::Acquire);
-            let chal = session.channel_challenge.load(Ordering::Acquire);
+            let backend_seq = session.channel.last_backend_seq.load(Ordering::Acquire);
+            let client_seq = session.channel.last_client_seq.load(Ordering::Acquire);
+            let chal = session.channel.channel_challenge.load(Ordering::Acquire);
             (backend_seq, client_seq, chal)
         };
 

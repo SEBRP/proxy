@@ -34,7 +34,7 @@ sv-proxy sits between Garry's Mod clients and multiple SRCDS backend servers. Cl
 - Steam server browser registration via Steamworks SDK (proxy appears as a server, no SRCDS `+hostport` needed)
 - A2S query handling (`A2S_INFO` answered directly by the proxy with live player counts)
 - Steam authentication on initial connection (auth ticket forwarded to backend, `BeginAuthSession()` succeeds)
-- Health checking, session management, rate limiting, graceful shutdown, config hot-reload
+- Session management, rate limiting, graceful shutdown, config hot-reload
 - Offline rejection flow (S2C_CHALLENGE with S2C_MAGICVERSION → C2S_CONNECT → reject popup)
 - Password injection on initial connections
 
@@ -109,7 +109,7 @@ graph TB
         OOB["OOB Handler<br/>Challenge / Connect / Query"]
         TE["Transfer Engine<br/>Signon reset + backend handshake"]
         SEQ["Sequence Translator<br/>8-byte header rewrite"]
-        HC["Health Checker<br/>A2S_INFO probes"]
+        DC["Daemon Client<br/>(gRPC)"]
         TUI["TUI / Headless<br/>Live dashboard"]
         MET["Prometheus Metrics"]
     end
@@ -117,8 +117,10 @@ graph TB
     Client["GMod Clients"] -- "UDP :27015" --> RW
     RW -- "UDP ephemeral" --> Backend["SRCDS Backends"]
     OOB -- "A2S queries" --> Backend
-    HC -- "A2S_INFO" --> Backend
+    DC -- "gRPC :50052" --> Daemon["MultiServer Daemon"]
+    Daemon -- "gRPC :50051" --> Backend
     TUI -. "Transfer command" .-> TE
+    DC -. "Routing, transfers,<br/>server list" .-> OOB
 ```
 
 ### Core Components
@@ -131,7 +133,7 @@ graph TB
 | **Transfer Engine** | Injects signon reset, performs OOB handshake with the new backend, recalculates sequence offsets, spawns a new relay task. |
 | **Sequence Translator** | After a transfer, offsets bytes 0--3 (outgoing seq) and 4--7 (incoming ack) of every channel packet so the client's netchannel sees no gap. |
 | **Rate Limiter** | Per-IP sliding window rate limiter on new connection handshakes (`src/rate_limiter.rs`). |
-| **Health Checker** | Periodic A2S_INFO probes with state machine (Unknown → Online / Reconnecting → Offline). After N consecutive failures a backend is declared down and its clients are disconnected with a reason message. |
+| **Daemon Client** | gRPC client connecting to the MultiServer daemon (`src/daemon_client.rs`). Receives server list, routing rules, transfer commands, and health status. Reports real client IPs back to the daemon. Auto-reconnects with 5s backoff; cached state preserved during disconnects. |
 | **TUI** | Interactive terminal dashboard (ratatui) showing servers, players, and logs. Transfers can be triggered from the player list. Falls back to headless mode when no TTY is detected. |
 
 ---
@@ -222,12 +224,14 @@ Actual transfer times have not been measured yet.
 ## Features
 
 - **Transparent relay** -- Zero payload inspection during normal gameplay. Adds one userspace hop of latency per direction (two extra syscalls per packet).
+- **Daemon integration** -- Connection to the MultiServer daemon via gRPC. The daemon provides dynamic server list, routing rules, health status, player transfers, and real client IP forwarding. The proxy reconnects automatically with cached state preserved.
+- **SteamID-based routing** -- Extracts SteamID64 from C2S_CONNECT auth tickets. Supports per-SteamID routing rules, triage-based redirect on mismatch, and transfer intents for seamless server switching.
 - **Steam server browser** -- The proxy registers itself with Steam's master servers via the Steamworks SDK (GameSocketShare mode). Hostname, map, gamemode, max_players, and live player count are controlled by `[steam_auth]` in config. No SRCDS `+hostport` trick needed.
-- **Seamless transfers** *(not yet verified end-to-end)* -- Intended to show players a loading screen instead of a disconnect. Triggered from the TUI or programmatically.
+- **Seamless transfers** *(not yet verified end-to-end)* -- Intended to show players a loading screen instead of a disconnect. Triggered from the TUI, the daemon, or programmatically via routing rules.
 - **A2S query handling** -- `A2S_INFO` is answered directly by the proxy with live player counts. `A2S_PLAYER` and `A2S_RULES` are handled by the Steamworks SDK or forwarded to the default backend.
 - **Offline rejection** -- When all backends are down, clients get a configurable disconnect message instead of a silent timeout.
-- **Health checking** -- Periodic A2S_INFO probes per backend with state machine (Unknown → Online / Reconnecting → Offline). Clients are disconnected with a reason message after N consecutive failures.
-- **Password injection** -- Optional per-backend `password` in config. The proxy replaces the client's password field inside `C2S_CONNECT` before forwarding — both on initial connections and transfers.
+- **Health checking** -- Health status comes from the daemon, which tracks heartbeats from game servers.
+- **Password injection** -- Optional per-backend `password` in config. The proxy replaces the client's password field inside `C2S_CONNECT` before forwarding -- both on initial connections and transfers.
 - **Rate limiting** -- Per-IP sliding window on new connection handshakes.
 - **Session reaping** -- Idle sessions cleaned up after configurable timeout. Sessions mid-transfer are exempt.
 - **Graceful shutdown** -- SIGTERM/SIGINT disconnects all clients with a reason message before exiting.
@@ -235,7 +239,7 @@ Actual transfer times have not been measured yet.
 - **Panic isolation** -- Relay tasks wrapped in `catch_unwind`; a panic tears down only the affected session.
 - **Prometheus metrics** -- Optional `/metrics` endpoint. See [METRICS.md](METRICS.md) for the full reference.
 - **File logging** -- Optional daily log files (`YYYY/MM/DD.log`) written on a dedicated thread.
-- **TUI dashboard** -- Interactive terminal UI showing servers, connected players, and a scrollable log. Transfers can be initiated by selecting a player and choosing a target backend.
+- **TUI dashboard** -- Interactive terminal UI showing servers, connected players, daemon connection status, and a scrollable log. Transfers can be initiated by selecting a player and choosing a target backend.
 
 ---
 
@@ -249,7 +253,7 @@ Transfers have not been tested end-to-end. The most fundamental risk is that the
 | **Auth ticket reuse rejected** | Critical | Steam may reject the same ticket being replayed to a second backend. Would cause transfer handshake failure. |
 | **Reliable message loss** | High | In-flight reliable messages from the old backend are silently dropped during transfer. Signon reset is sent 3x, but no drain period. |
 | **Lua state conflict** | Medium | Client Lua VM may not reset across signon reset — old hooks/panels persist. Backends must clean up explicitly. |
-| **Client IP masking** | Medium | Backends see the proxy's IP for all players. Breaks IP bans, GeoIP, backend-side rate limiting. |
+| **Client IP masking** | Low | The proxy reports real client IPs to the daemon, which forwards them to game servers via `__MultiServer_ClientRealIP` events. |
 | **Added latency** | Low--Medium | One extra userspace hop per direction (two syscalls). Small on same-host/Docker deployments. |
 | **Prediction desync** | Low | Brief rubber-banding after transfer until first full snapshot. Self-correcting. |
 | **Flow control mismatch** | Low | New backend starts with loss=0%, client retains old state. Self-correcting. |
@@ -258,37 +262,31 @@ Transfers have not been tested end-to-end. The most fundamental risk is that the
 
 ## Configuration
 
-Configuration is in `config.toml` (searched in the working directory by default).
+Configuration is in `config.toml` (searched in the working directory by default). The proxy connects to the connector daemon via gRPC and receives server list, routing rules, health status, and transfer commands dynamically.
 
 ```toml
 [proxy]
 bind = "0.0.0.0:27015"
 max_players = 128
-session_timeout = 60        # seconds
-relay_workers = 2           # shared listener workers
-health_check_interval = 10  # seconds between A2S probes
-health_check_failures = 3   # consecutive failures before declaring backend dead
-rate_limit_per_ip = 3       # new sessions/s per IP (0 = disabled)
-# metrics_bind = "0.0.0.0:9100"
-# log_dir = "logs"
+session_timeout = 60
+relay_workers = 2
+rate_limit_per_ip = 3
+transfer_intent_ttl = 15
 
-[[server]]
-name = "lobby"
-address = "127.0.0.1:27016"
-default = true
-max_players = 32
+[daemon]
+address = "grpc-daemon:50052"
+proxy_id = "sv-proxy-1"
 
-[[server]]
-name = "darkrp-1"
-address = "127.0.0.1:27017"
-default = false
-max_players = 64
-# password = "secret"     # proxy injects this into C2S_CONNECT
+# Optional mTLS (omit for plaintext on trusted networks)
+# [daemon.tls]
+# ca_cert = "certs/ca.crt"
+# cert = "certs/proxy.crt"
+# key = "certs/proxy.key"
+# server_name = "daemon"
 ```
 
-- Exactly one server must have `default = true` (new connections land here).
-- Non-default backends should be hidden from the server browser (`sv_lan 1`) and firewalled so clients cannot bypass the proxy.
-- When `password` is set on a server, the proxy replaces the client's password with this value in every `C2S_CONNECT`. Omit the field (or remove it) to pass the client's password through unchanged.
+- The `proxy_id` must match the CN of the proxy's client certificate (when using mTLS).
+- The daemon provides `default_server` and `offline_message` via the `RegisterProxy` response.
 
 ---
 
@@ -340,7 +338,7 @@ For a full Docker Compose stack (proxy + multiple GMod servers, addon management
 
 ### Backend Hiding
 
-Backends can be hidden from direct connections via firewall rules or by not port-forwarding them. Alternatively, set a `password` on each `[[server]]` in config — the proxy injects the password into every `C2S_CONNECT`, so players connect through the proxy transparently while direct joins are blocked by the backend's `sv_password`.
+Backends can be hidden from direct connections via firewall rules or by not port-forwarding them. The proxy supports per-backend password injection — when a backend has a password configured (via the daemon), the proxy replaces the client's password field in every `C2S_CONNECT`, so players connect through the proxy transparently while direct joins are blocked by the backend's `sv_password`.
 
 Keeping backends open to the public also works — there is no requirement to hide them.
 

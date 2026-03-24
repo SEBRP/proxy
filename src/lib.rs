@@ -6,7 +6,6 @@
 
 pub mod config;
 pub mod daemon_client;
-pub mod health;
 pub mod protocol;
 pub mod proxy;
 pub mod proxy_state;
@@ -23,5 +22,4 @@ pub mod proto {
     tonic::include_proto!("proxy");
 }
 
-pub use health::ServerStatus;
-pub use proxy_state::ProxyState;
+pub use proxy_state::{ProxyState, ServerStatus};

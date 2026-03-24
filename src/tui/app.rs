@@ -397,14 +397,14 @@ impl App {
         };
 
         let out_seq = session
-            .last_backend_seq
+            .channel.last_backend_seq
             .load(std::sync::atomic::Ordering::Relaxed)
             .wrapping_add(1);
         let in_ack = session
-            .last_client_seq
+            .channel.last_client_seq
             .load(std::sync::atomic::Ordering::Relaxed);
         let chal = session
-            .channel_challenge
+            .channel.channel_challenge
             .load(std::sync::atomic::Ordering::Relaxed);
         let client_pkt = build_channel_disconnect(out_seq, in_ack, "Kicked by operator", chal);
         let backend_pkt = build_channel_disconnect(out_seq, 0, "Kicked by operator", chal);
