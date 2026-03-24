@@ -3,13 +3,11 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use anyhow::{Context, Result, bail};
-use arc_swap::ArcSwap;
 use tokio::net::UdpSocket;
 use tracing::{debug, info, warn};
 
-use crate::config::Config;
-use crate::health::{ServerHealthMap, ServerStatus};
 use crate::protocol::build_retry_command;
+use crate::proxy_state::ProxyState;
 use crate::session::SessionStore;
 
 /// How many copies of the retry packet to send (UDP loss tolerance).
@@ -21,22 +19,19 @@ const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50)
 pub struct TransferEngine {
     sessions: SessionStore,
     listener: Arc<UdpSocket>,
-    config: Arc<ArcSwap<Config>>,
-    health_map: ServerHealthMap,
+    state: Arc<ProxyState>,
 }
 
 impl TransferEngine {
     pub fn new(
         sessions: SessionStore,
         listener: Arc<UdpSocket>,
-        config: Arc<ArcSwap<Config>>,
-        health_map: ServerHealthMap,
+        state: Arc<ProxyState>,
     ) -> Self {
         Self {
             sessions,
             listener,
-            config,
-            health_map,
+            state,
         }
     }
 
@@ -46,26 +41,19 @@ impl TransferEngine {
         target_server_name: &str,
     ) -> Result<()> {
         let start = std::time::Instant::now();
-        let cfg = self.config.load();
-        let target_server = cfg
-            .servers
-            .iter()
-            .find(|s| s.name == target_server_name)
-            .context("Target server not found in config")?;
+        let target_server = self
+            .state
+            .get_server(target_server_name)
+            .context("Target server not found")?;
 
-        let target_status = self
-            .health_map
-            .get(target_server_name)
-            .map(|v| *v)
-            .unwrap_or(ServerStatus::Unknown);
-        if target_status == ServerStatus::Offline {
+        if !target_server.online {
             bail!(
                 "Target server '{}' is offline — aborting transfer",
                 target_server_name
             );
         }
 
-        let new_backend_name = target_server.name.clone();
+        let new_backend_name = target_server.server_id.clone();
 
         info!(
             "Transfer {} → {} (retry method)",

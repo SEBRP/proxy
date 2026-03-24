@@ -248,6 +248,83 @@ pub fn inject_connect_password(packet: &[u8], new_password: &str) -> Option<Vec<
     Some(out)
 }
 
+// ── SteamID extraction ──────────────────────────────────────────────
+
+/// Extract the SteamID64 from a C2S_CONNECT **payload** (without the 5-byte
+/// OOB header).
+///
+/// Layout after the 4 fixed i32 fields (CONNECT_STRINGS_OFFSET = 16):
+///   name\0  password\0  game_version\0  auth_ticket_len(u32 LE)  auth_ticket…
+///
+/// The auth ticket starts with a GC token length (u32 LE) followed by the
+/// GC token itself.  Within the GC token the SteamID64 sits at offset 4
+/// (after a 4-byte token header).
+///
+/// Returns `None` on any parse failure — callers should route to the default
+/// server when extraction fails.
+pub fn extract_steam_id_64(payload: &[u8]) -> Option<u64> {
+    if payload.len() <= CONNECT_STRINGS_OFFSET {
+        return None;
+    }
+    let strings = &payload[CONNECT_STRINGS_OFFSET..];
+
+    // Skip name\0
+    let name_end = strings.iter().position(|&b| b == 0)?;
+    let after_name = name_end + 1;
+
+    // Skip password\0
+    let pw_bytes = strings.get(after_name..)?;
+    let pw_end = pw_bytes.iter().position(|&b| b == 0)?;
+    let after_pw = after_name + pw_end + 1;
+
+    // Skip game_version\0  (e.g. "24.12.10\0")
+    let ver_bytes = strings.get(after_pw..)?;
+    let ver_end = ver_bytes.iter().position(|&b| b == 0)?;
+    let after_ver = after_pw + ver_end + 1;
+
+    // auth_ticket_len (u32 LE)
+    let ticket_start = CONNECT_STRINGS_OFFSET + after_ver;
+    if ticket_start + 4 > payload.len() {
+        return None;
+    }
+    let ticket_len =
+        u32::from_le_bytes(payload[ticket_start..ticket_start + 4].try_into().ok()?) as usize;
+    let ticket_data_start = ticket_start + 4;
+    if ticket_data_start + ticket_len > payload.len() || ticket_len < 12 {
+        return None;
+    }
+    let ticket = &payload[ticket_data_start..ticket_data_start + ticket_len];
+
+    // GC token: length(u32 LE) + token data.
+    // The SteamID64 is at offset 4 within the GC token (after a 4-byte header).
+    let gc_token_len = u32::from_le_bytes(ticket[..4].try_into().ok()?) as usize;
+    if gc_token_len < 12 || 4 + gc_token_len > ticket.len() {
+        return None;
+    }
+    let gc_token = &ticket[4..4 + gc_token_len];
+
+    // GC token layout: header(4 bytes) + steam_id_64(u64 LE) + ...
+    if gc_token.len() < 12 {
+        return None;
+    }
+    let steam_id = u64::from_le_bytes(gc_token[4..12].try_into().ok()?);
+
+    // Sanity: valid Steam IDs for individual accounts start with 0x0110000100000000.
+    // Universe(8) = 1, Type(4) = 1, Instance(20) = 1, AccountID(32).
+    if steam_id == 0 {
+        return None;
+    }
+
+    Some(steam_id)
+}
+
+/// Same as `extract_steam_id_64` but operates on a full C2S_CONNECT packet
+/// (with OOB header).
+pub fn extract_steam_id_64_from_packet(data: &[u8]) -> Option<u64> {
+    let payload = extract_connect_payload(data)?;
+    extract_steam_id_64(&payload)
+}
+
 // ── Logging helpers ─────────────────────────────────────────────────
 
 /// Human-readable packet type description for logging.

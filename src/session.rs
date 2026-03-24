@@ -7,6 +7,8 @@ use dashmap::DashMap;
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 
+use crate::routing::RoutingState;
+
 pub(crate) type SessionId = SocketAddr;
 
 pub struct Session {
@@ -29,9 +31,18 @@ pub struct Session {
     /// for the packet the backend doesn't know about.  Cleared when the
     /// session is torn down by the client's disconnect.
     pub pending_retry: Arc<AtomicBool>,
+
+    /// SteamID64 extracted from C2S_CONNECT auth ticket.
+    pub steam_id_64: Arc<AtomicU64>,
+    /// Set when routing rules indicate this client should be on a different server.
+    /// Checked in relay.rs after channel_challenge is captured.
+    pub needs_redirect: Arc<AtomicBool>,
+    /// Target server name for redirect (set together with needs_redirect).
+    pub redirect_target: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl Session {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         client_addr: SocketAddr,
         backend_addr: SocketAddr,
@@ -39,8 +50,12 @@ impl Session {
         backend_socket: Arc<UdpSocket>,
         relay_task: JoinHandle<()>,
         last_backend_seq: Arc<AtomicU32>,
+        last_client_seq: Arc<AtomicU32>,
         channel_challenge: Arc<AtomicU32>,
         pending_retry: Arc<AtomicBool>,
+        steam_id_64: Arc<AtomicU64>,
+        needs_redirect: Arc<AtomicBool>,
+        redirect_target: Arc<std::sync::Mutex<Option<String>>>,
     ) -> Self {
         let now = Instant::now();
         Self {
@@ -52,9 +67,12 @@ impl Session {
             connected_at: now,
             last_activity: now,
             last_backend_seq,
-            last_client_seq: Arc::new(AtomicU32::new(0)),
+            last_client_seq,
             channel_challenge,
             pending_retry,
+            steam_id_64,
+            needs_redirect,
+            redirect_target,
         }
     }
 }
@@ -93,6 +111,9 @@ pub struct SessionStore {
     /// Keyed by IP (not IP:port) because the client port changes on reconnect.
     /// Cleared after use or after expiry.
     transfer_intents: Arc<DashMap<std::net::IpAddr, TransferIntent>>,
+    /// Optional routing state — if set, `remove()` automatically cleans up
+    /// the permanent SteamID mapping for the removed session.
+    routing: Option<RoutingState>,
 }
 
 impl SessionStore {
@@ -101,7 +122,13 @@ impl SessionStore {
             inner: Arc::new(DashMap::new()),
             total_created: Arc::new(AtomicU64::new(0)),
             transfer_intents: Arc::new(DashMap::new()),
+            routing: None,
         }
+    }
+
+    /// Attach routing state so `remove()` can clean up SteamID mappings.
+    pub fn set_routing(&mut self, routing: RoutingState) {
+        self.routing = Some(routing);
     }
 
     pub fn insert(&self, session: Session) -> bool {
@@ -173,6 +200,58 @@ impl SessionStore {
             .unwrap_or(false)
     }
 
+    pub fn set_steam_id(&self, client_addr: &SocketAddr, steam_id: u64) {
+        if let Some(session) = self.inner.get(client_addr) {
+            session.steam_id_64.store(steam_id, Ordering::Release);
+        }
+    }
+
+    pub fn get_steam_id(&self, client_addr: &SocketAddr) -> u64 {
+        self.inner
+            .get(client_addr)
+            .map(|s| s.steam_id_64.load(Ordering::Acquire))
+            .unwrap_or(0)
+    }
+
+    pub fn set_needs_redirect(&self, client_addr: &SocketAddr, target: String) {
+        if let Some(session) = self.inner.get(client_addr) {
+            *session.redirect_target.lock().unwrap() = Some(target);
+            session.needs_redirect.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn needs_redirect(&self, client_addr: &SocketAddr) -> bool {
+        self.inner
+            .get(client_addr)
+            .map(|s| s.needs_redirect.load(Ordering::Acquire))
+            .unwrap_or(false)
+    }
+
+    pub fn take_redirect_target(&self, client_addr: &SocketAddr) -> Option<String> {
+        let session = self.inner.get(client_addr)?;
+        if session.needs_redirect.load(Ordering::Acquire) {
+            session.needs_redirect.store(false, Ordering::Release);
+            session.redirect_target.lock().unwrap().take()
+        } else {
+            None
+        }
+    }
+
+    pub fn get_needs_redirect_atomic(&self, client_addr: &SocketAddr) -> Option<Arc<AtomicBool>> {
+        self.inner
+            .get(client_addr)
+            .map(|s| s.needs_redirect.clone())
+    }
+
+    pub fn get_redirect_target_lock(
+        &self,
+        client_addr: &SocketAddr,
+    ) -> Option<Arc<std::sync::Mutex<Option<String>>>> {
+        self.inner
+            .get(client_addr)
+            .map(|s| s.redirect_target.clone())
+    }
+
     /// Store a transfer intent: when a client reconnects from this IP,
     /// route them to `target_server_name` instead of the default.
     pub fn set_transfer_intent(&self, client_ip: std::net::IpAddr, target_server_name: String) {
@@ -213,6 +292,10 @@ impl SessionStore {
             let duration = Instant::now().duration_since(s.connected_at).as_secs_f64();
             metrics::histogram!("session_duration_seconds").record(duration);
             self.update_gauges();
+            // Clean up permanent SteamID routing mapping.
+            if let Some(ref routing) = self.routing {
+                routing.remove_steam_id(client_addr);
+            }
             s
         })
     }
@@ -292,6 +375,15 @@ impl SessionStore {
             self.update_gauges();
         }
         expired
+    }
+
+    /// Find the client address for a given SteamID64.  Returns `None` if
+    /// no active session matches.
+    pub fn find_by_steam_id(&self, steam_id_64: u64) -> Option<SocketAddr> {
+        self.inner
+            .iter()
+            .find(|entry| entry.value().steam_id_64.load(Ordering::Acquire) == steam_id_64)
+            .map(|entry| *entry.key())
     }
 
     pub fn sessions_for_backend(&self, backend: SocketAddr) -> Vec<SocketAddr> {

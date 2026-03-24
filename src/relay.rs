@@ -1,15 +1,21 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 
+use crate::daemon_client::DaemonClientHandle;
 use crate::protocol::{
-    MAX_PACKET_SIZE, Packet, build_channel_disconnect, classify, describe_packet,
-    hex_prefix, read_channel_challenge, read_seq, sniff_disconnect, write_seq,
+    MAX_PACKET_SIZE, Packet, build_channel_disconnect, build_retry_command, classify,
+    describe_packet, hex_prefix, read_channel_challenge, read_seq, sniff_disconnect, write_seq,
 };
+use crate::routing::RoutingState;
 use crate::session::SessionStore;
+
+/// How many copies of the redirect retry packet to send (UDP loss tolerance).
+const REDIRECT_RETRY_COPIES: u32 = 3;
+const REDIRECT_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Spawn a backend→client relay task.
 pub fn spawn_backend_relay(
@@ -17,10 +23,17 @@ pub fn spawn_backend_relay(
     listener: Arc<UdpSocket>,
     client_addr: SocketAddr,
     expected_backend: SocketAddr,
+    backend_name: String,
     sessions: SessionStore,
     last_backend_seq: Arc<AtomicU32>,
     channel_challenge: Arc<AtomicU32>,
     pending_retry: Arc<AtomicBool>,
+    needs_redirect: Arc<AtomicBool>,
+    redirect_target: Arc<std::sync::Mutex<Option<String>>>,
+    last_client_seq: Arc<AtomicU32>,
+    steam_id_64: Arc<AtomicU64>,
+    routing: RoutingState,
+    daemon_client: Option<DaemonClientHandle>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         tracing::debug!(
@@ -84,6 +97,60 @@ pub fn spawn_backend_relay(
                                             "Captured channel challenge 0x{:08X} for {} (from backend {})",
                                             chal, client_addr, expected_backend,
                                         );
+
+                                        // Check if this client needs a redirect (routing mismatch).
+                                        if needs_redirect.load(Ordering::Acquire) {
+                                            let target = redirect_target.lock().unwrap().take();
+                                            needs_redirect.store(false, Ordering::Release);
+                                            if let Some(target_name) = target {
+                                                tracing::info!(
+                                                    "Redirect triggered for {} → {} (challenge captured)",
+                                                    client_addr, target_name
+                                                );
+                                                // Store transfer intent and send retry.
+                                                sessions.set_transfer_intent(
+                                                    client_addr.ip(),
+                                                    target_name.clone(),
+                                                );
+                                                let client_seq = last_client_seq.load(Ordering::Acquire);
+                                                let retry_seq = raw_seq.wrapping_add(1);
+                                                let retry_pkt = build_retry_command(retry_seq, client_seq, chal);
+                                                sessions.set_pending_retry(&client_addr, true);
+                                                for i in 0..REDIRECT_RETRY_COPIES {
+                                                    let _ = listener.send_to(&retry_pkt, client_addr).await;
+                                                    if i + 1 < REDIRECT_RETRY_COPIES {
+                                                        tokio::time::sleep(REDIRECT_RETRY_INTERVAL).await;
+                                                    }
+                                                }
+                                                metrics::counter!("triage_redirects_total", "target" => target_name)
+                                                    .increment(1);
+                                            }
+                                        } else {
+                                            // No redirect needed — successful connect.
+                                            // Record connect-to-play latency.
+                                            let c2p = sessions
+                                                .get_session(&client_addr)
+                                                .map(|s| s.connected_at.elapsed().as_secs_f64());
+                                            if let Some(secs) = c2p {
+                                                metrics::histogram!("connect_to_play_seconds").record(secs);
+                                            }
+                                            // Store permanent SteamID and clean up triage.
+                                            let sid = steam_id_64.load(Ordering::Acquire);
+                                            if sid != 0 {
+                                                routing.insert_steam_id(client_addr, sid);
+                                                routing.remove_triage(&client_addr.ip());
+
+                                                // Report client connect to the daemon for IP forwarding.
+                                                if let Some(ref dc) = daemon_client {
+                                                    dc.report_client_connect(
+                                                        &sid.to_string(),
+                                                        &client_addr.ip().to_string(),
+                                                        client_addr.port() as u32,
+                                                        &backend_name,
+                                                    );
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }

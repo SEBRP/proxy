@@ -11,14 +11,34 @@ use arc_swap::ArcSwap;
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
 
-use sv_proxy::ServerHealthMap;
+use sv_proxy::ProxyState;
 use sv_proxy::config::Config;
 use sv_proxy::protocol::{NetMessage, OOB_HEADER, OobType, build_channel_disconnect};
 use sv_proxy::proxy::Proxy;
+use sv_proxy::proxy_state::BackendServerInfo;
 use sv_proxy::session::SessionStore;
 
-fn empty_health_map() -> ServerHealthMap {
-    Arc::new(dashmap::DashMap::new())
+fn make_proxy_state(config: &Config) -> Arc<ProxyState> {
+    let state = Arc::new(ProxyState::new());
+    for sc in &config.servers {
+        let addr: std::net::SocketAddr = sc.address.parse().unwrap();
+        state.upsert_server(BackendServerInfo {
+            server_id: sc.name.clone(),
+            address: addr,
+            max_players: sc.max_players as i32,
+            player_count: 0,
+            bot_count: 0,
+            online: false,
+            password: sc.password.clone(),
+        });
+        if sc.default {
+            state.set_default_server_id(&sc.name);
+        }
+    }
+    if let Some(ref msg) = config.proxy.offline_message {
+        state.set_offline_message(msg);
+    }
+    state
 }
 
 /// Helper: build a Config programmatically with dynamic port assignments.
@@ -66,9 +86,10 @@ async fn recv_timeout(sock: &UdpSocket, buf: &mut [u8], ms: u64, msg: &str) -> (
 /// Uses the actual library types — no reimplementation.
 async fn start_proxy(toml_str: &str) -> (SessionStore, SocketAddr, tokio::task::JoinHandle<()>) {
     let config = Config::parse(toml_str).unwrap();
+    let state = make_proxy_state(&config);
     let config = Arc::new(ArcSwap::new(Arc::new(config)));
     let sessions = SessionStore::new();
-    let proxy = Proxy::new(config, sessions.clone(), empty_health_map())
+    let proxy = Proxy::new(config, sessions.clone(), state)
         .await
         .unwrap();
     let proxy_addr = proxy.listener().local_addr().unwrap();
@@ -844,9 +865,10 @@ async fn graceful_shutdown_disconnects_clients() {
     let (backend, backend_port) = ephemeral_socket().await;
     let toml = make_config(0, &[("lobby", backend_port, true)]);
     let config = Config::parse(&toml).unwrap();
+    let state = make_proxy_state(&config);
     let config = Arc::new(ArcSwap::new(Arc::new(config)));
     let sessions = SessionStore::new();
-    let proxy = Proxy::new(config, sessions.clone(), empty_health_map())
+    let proxy = Proxy::new(config, sessions.clone(), state)
         .await
         .unwrap();
     let proxy_addr = proxy.listener().local_addr().unwrap();

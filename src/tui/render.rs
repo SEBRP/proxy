@@ -136,33 +136,38 @@ fn draw_header(f: &mut ratatui::Frame, area: Rect, app: &App) {
     let active = app.sessions.active_count();
     let total = app.sessions.total_created();
 
-    let title_spans: Vec<Span> = if app.steam_auth.is_some() {
+    let mut title_spans: Vec<Span> = vec![Span::styled(
+        format!(
+            " sv-proxy │ Players: {} │ Total sessions: {} ",
+            active, total
+        ),
+        Style::default().fg(Color::Cyan),
+    )];
+
+    // Daemon connection status
+    let (daemon_text, daemon_color) = if app.state.is_daemon_connected() {
+        ("connected", Color::Green)
+    } else if app.state.has_servers() {
+        ("reconnecting", Color::Yellow)
+    } else {
+        ("disconnected", Color::Red)
+    };
+    title_spans.push(Span::styled("│ Daemon: ", Style::default().fg(Color::Cyan)));
+    title_spans.push(Span::styled(daemon_text, Style::default().fg(daemon_color)));
+
+    // Steam auth status
+    if app.steam_auth.is_some() {
         let (status_text, status_color) = match app.steam_auth_status {
             SteamAuthStatus::Online => ("online", Color::Green),
             SteamAuthStatus::Starting => ("starting", Color::Yellow),
             SteamAuthStatus::Error => ("error", Color::Red),
             SteamAuthStatus::Stopped => ("stopped", Color::DarkGray),
         };
-        vec![
-            Span::styled(
-                format!(
-                    " sv-proxy │ Players: {} │ Total sessions: {} │ Steam: ",
-                    active, total
-                ),
-                Style::default().fg(Color::Cyan),
-            ),
-            Span::styled(status_text, Style::default().fg(status_color)),
-            Span::styled(" ", Style::default().fg(Color::Cyan)),
-        ]
-    } else {
-        vec![Span::styled(
-            format!(
-                " sv-proxy │ Players: {} │ Total sessions: {} ",
-                active, total
-            ),
-            Style::default().fg(Color::Cyan),
-        )]
-    };
+        title_spans.push(Span::styled(" │ Steam: ", Style::default().fg(Color::Cyan)));
+        title_spans.push(Span::styled(status_text, Style::default().fg(status_color)));
+    }
+
+    title_spans.push(Span::styled(" ", Style::default().fg(Color::Cyan)));
 
     let block = Block::bordered()
         .title(Line::from(title_spans))

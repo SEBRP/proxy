@@ -15,11 +15,13 @@ use tracing_subscriber::util::SubscriberInitExt;
 
 use multi_server_common::file_logger;
 use multi_server_common::log_buffer::{LogBuffer, TuiLogLayer};
-use sv_proxy::ServerHealthMap;
+use sv_proxy::ProxyState;
 use sv_proxy::config::Config;
+use sv_proxy::daemon_client::spawn_daemon_client;
 use sv_proxy::health::spawn_health_checker;
 use sv_proxy::protocol::build_channel_disconnect;
 use sv_proxy::proxy::Proxy;
+use sv_proxy::proxy_state::BackendServerInfo;
 use sv_proxy::session::SessionStore;
 use sv_proxy::steam_auth;
 use sv_proxy::transfer::TransferEngine;
@@ -40,8 +42,24 @@ async fn main() -> Result<()> {
     info!("Loaded config from {:?}", config_path);
 
     if let Some(addr) = config.proxy.metrics_bind {
-        let builder = metrics_exporter_prometheus::PrometheusBuilder::new();
-        builder
+        use metrics_exporter_prometheus::Matcher;
+        let handshake_buckets = vec![0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0];
+        metrics_exporter_prometheus::PrometheusBuilder::new()
+            .set_buckets_for_metric(
+                Matcher::Prefix("transfer_duration".to_string()),
+                &handshake_buckets,
+            )
+            .expect("invalid transfer_duration buckets")
+            .set_buckets_for_metric(
+                Matcher::Prefix("connect_to_play".to_string()),
+                &handshake_buckets,
+            )
+            .expect("invalid connect_to_play buckets")
+            .set_buckets_for_metric(
+                Matcher::Prefix("session_duration".to_string()),
+                &[1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0],
+            )
+            .expect("invalid session_duration buckets")
             .with_http_listener(addr)
             .install()
             .expect("Failed to install Prometheus exporter");
@@ -57,14 +75,40 @@ async fn main() -> Result<()> {
             .as_secs_f64(),
     );
 
+    let state = Arc::new(ProxyState::new());
+
+    // In legacy mode, seed ProxyState from [[server]] entries in config.
+    if !config.is_daemon_mode() {
+        for sc in &config.servers {
+            let addr: std::net::SocketAddr = sc
+                .address
+                .parse()
+                .expect("server address must be a valid SocketAddr");
+            state.upsert_server(BackendServerInfo {
+                server_id: sc.name.clone(),
+                address: addr,
+                max_players: sc.max_players as i32,
+                player_count: 0,
+                bot_count: 0,
+                online: false,
+                password: sc.password.clone(),
+            });
+            if sc.default {
+                state.set_default_server_id(&sc.name);
+            }
+        }
+        state.set_offline_message(
+            &config.proxy.offline_message.clone().unwrap_or_default(),
+        );
+    }
+
     let config = Arc::new(ArcSwap::new(Arc::new(config)));
-    let sessions = SessionStore::new();
+    let mut sessions = SessionStore::new();
 
     spawn_config_reloader(config_path.clone(), config.clone());
 
-    let health_map: ServerHealthMap = Arc::new(dashmap::DashMap::new());
-
-    let mut proxy = Proxy::new(config.clone(), sessions.clone(), health_map.clone()).await?;
+    let mut proxy = Proxy::new(config.clone(), sessions.clone(), state.clone()).await?;
+    sessions.set_routing(proxy.routing());
     let listener = proxy.listener();
 
     // Reaper: periodically expire idle sessions and notify both sides.
@@ -111,19 +155,31 @@ async fn main() -> Result<()> {
         proxy.set_steam_auth(sh.clone());
     }
 
-    let _health_handle = spawn_health_checker(
+    // In daemon mode: connect to daemon for server state.
+    // In legacy mode: run the health checker polling loop.
+    let daemon_handle = spawn_daemon_client(
         config.clone(),
+        state.clone(),
         sessions.clone(),
         listener.clone(),
-        health_map.clone(),
     );
+    if let Some(ref dh) = daemon_handle {
+        proxy.set_daemon_client(dh.clone());
+    }
+    if !config.load().is_daemon_mode() {
+        let _health_handle = spawn_health_checker(
+            config.clone(),
+            sessions.clone(),
+            listener.clone(),
+            state.clone(),
+        );
+    }
 
     if is_tty {
         let transfer_engine = TransferEngine::new(
             sessions.clone(),
             listener.clone(),
-            config.clone(),
-            health_map.clone(),
+            state.clone(),
         );
 
         let proxy_handle = tokio::spawn(async move {
@@ -136,7 +192,7 @@ async fn main() -> Result<()> {
             config.clone(),
             sessions.clone(),
             log_buffer,
-            health_map.clone(),
+            state.clone(),
         );
         app.set_transfer_engine(transfer_engine);
         app.set_listener(listener.clone());

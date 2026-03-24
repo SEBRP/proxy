@@ -4,11 +4,11 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use dashmap::DashMap;
 use tokio::net::UdpSocket;
 
 use crate::config::Config;
 use crate::protocol::{OOB_HEADER, OobType, build_channel_disconnect};
+use crate::proxy_state::ProxyState;
 use crate::session::SessionStore;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,14 +30,15 @@ impl std::fmt::Display for ServerStatus {
     }
 }
 
-/// Shared across proxy, TUI, and transfer engine.
-pub type ServerHealthMap = Arc<DashMap<String, ServerStatus>>;
-
+/// Spawn the legacy health checker (used when no daemon is configured).
+///
+/// Probes each backend via A2S_INFO and updates `ProxyState` server
+/// online status.  Disconnects clients when a backend goes offline.
 pub fn spawn_health_checker(
     config: Arc<ArcSwap<Config>>,
     sessions: SessionStore,
     listener: Arc<UdpSocket>,
-    health_map: ServerHealthMap,
+    state: Arc<ProxyState>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let probe_socket = match UdpSocket::bind("0.0.0.0:0").await {
@@ -51,14 +52,21 @@ pub fn spawn_health_checker(
         let mut failure_counts: std::collections::HashMap<String, u32> =
             std::collections::HashMap::new();
 
+        // Track previous status locally for state-machine transitions
+        // (Unknown → Online, Online → Reconnecting → Offline).
+        let mut prev_status: std::collections::HashMap<String, ServerStatus> =
+            std::collections::HashMap::new();
+
         loop {
             let cfg = config.load();
             let interval = Duration::from_secs(cfg.proxy.health_check_interval.max(1));
             let max_failures = cfg.proxy.health_check_failures.max(1);
 
             // Prune entries for servers removed during a config hot-reload.
-            health_map.retain(|name, _| cfg.servers.iter().any(|s| s.name == *name));
-            failure_counts.retain(|name, _| cfg.servers.iter().any(|s| s.name == *name));
+            let known_names: std::collections::HashSet<String> =
+                cfg.servers.iter().map(|s| s.name.clone()).collect();
+            failure_counts.retain(|name, _| known_names.contains(name));
+            prev_status.retain(|name, _| known_names.contains(name));
 
             tokio::time::sleep(interval).await;
 
@@ -68,9 +76,9 @@ pub fn spawn_health_checker(
                 let addr = server.socket_addr();
                 let alive = probe_backend(&probe_socket, addr).await;
 
-                let prev = health_map
+                let prev = prev_status
                     .get(&server.name)
-                    .map(|v| *v)
+                    .copied()
                     .unwrap_or(ServerStatus::Unknown);
 
                 let count = failure_counts.entry(server.name.clone()).or_insert(0);
@@ -80,7 +88,8 @@ pub fn spawn_health_checker(
 
                     if prev != ServerStatus::Online {
                         failure_counts.remove(&server.name);
-                        health_map.insert(server.name.clone(), ServerStatus::Online);
+                        prev_status.insert(server.name.clone(), ServerStatus::Online);
+                        state.set_server_online(&server.name, true);
                         tracing::info!("Backend '{}' ({}) is online", server.name, server.address);
                     }
                 } else {
@@ -89,7 +98,8 @@ pub fn spawn_health_checker(
 
                     if *count >= max_failures {
                         if prev != ServerStatus::Offline {
-                            health_map.insert(server.name.clone(), ServerStatus::Offline);
+                            prev_status.insert(server.name.clone(), ServerStatus::Offline);
+                            state.set_server_online(&server.name, false);
                             failure_counts.remove(&server.name);
 
                             let clients = sessions.sessions_for_backend(addr);
@@ -112,7 +122,7 @@ pub fn spawn_health_checker(
                             still_offline_count += 1;
                         }
                     } else if prev == ServerStatus::Online {
-                        health_map.insert(server.name.clone(), ServerStatus::Reconnecting);
+                        prev_status.insert(server.name.clone(), ServerStatus::Reconnecting);
                         tracing::info!(
                             "Backend '{}' ({}) heartbeat failed ({}/{})",
                             server.name,
@@ -121,7 +131,8 @@ pub fn spawn_health_checker(
                             max_failures
                         );
                     } else if prev == ServerStatus::Unknown {
-                        health_map.insert(server.name.clone(), ServerStatus::Offline);
+                        prev_status.insert(server.name.clone(), ServerStatus::Offline);
+                        state.set_server_online(&server.name, false);
                         tracing::info!(
                             "Backend '{}' ({}) heartbeat failed ({}/{})",
                             server.name,
