@@ -1,9 +1,5 @@
-//! Daemon-provided shared state for the proxy.
-//!
-//! Populated by [`DaemonClientHandle`](crate::daemon_client::DaemonClientHandle)
-//! when connected to the connector daemon, or bootstrapped from static
-//! `[[server]]` config in legacy mode.  All query methods are lock-free
-//! for the hot path (packet relay).
+//! Shared state for the proxy, populated by the daemon gRPC client.
+//! All query methods are lock-free for the hot path (packet relay).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -12,7 +8,24 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 
-use crate::health::ServerStatus;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerStatus {
+    Unknown,
+    Online,
+    Reconnecting,
+    Offline,
+}
+
+impl std::fmt::Display for ServerStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ServerStatus::Unknown => write!(f, "unknown"),
+            ServerStatus::Online => write!(f, "online"),
+            ServerStatus::Reconnecting => write!(f, "reconnecting"),
+            ServerStatus::Offline => write!(f, "offline"),
+        }
+    }
+}
 
 /// Information about a backend game server.
 #[derive(Debug, Clone)]
@@ -49,8 +62,8 @@ pub struct RoutingRuleEntry {
     pub ttl_seconds: i64,
 }
 
-/// Shared state for the proxy, populated by the daemon gRPC client
-/// or bootstrapped from static config.  Thread-safe, lock-free reads.
+/// Shared state for the proxy, populated by the daemon gRPC client.
+/// Thread-safe, lock-free reads.
 pub struct ProxyState {
     servers: DashMap<String, BackendServerInfo>,
     routing_rules: ArcSwap<Vec<RoutingRuleEntry>>,

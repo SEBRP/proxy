@@ -11,15 +11,12 @@ use crate::routing::RoutingState;
 
 pub(crate) type SessionId = SocketAddr;
 
-pub struct Session {
-    pub client_addr: SocketAddr,
-    pub backend_addr: SocketAddr,
-    pub backend_name: String,
-    pub backend_socket: Arc<UdpSocket>,
-    relay_task: JoinHandle<()>,
-    pub connected_at: Instant,
-    pub last_activity: Instant,
-
+/// Shared atomic state for a single player connection.
+///
+/// Created once per connection and shared (via `Arc` fields) between the
+/// `Session`, the backend relay task, and the proxy packet handler.
+#[derive(Clone)]
+pub struct ChannelState {
     pub last_backend_seq: Arc<AtomicU32>,
     pub last_client_seq: Arc<AtomicU32>,
     /// The netchannel challenge the client expects.  Captured from the
@@ -31,7 +28,6 @@ pub struct Session {
     /// for the packet the backend doesn't know about.  Cleared when the
     /// session is torn down by the client's disconnect.
     pub pending_retry: Arc<AtomicBool>,
-
     /// SteamID64 extracted from C2S_CONNECT auth ticket.
     pub steam_id_64: Arc<AtomicU64>,
     /// Set when routing rules indicate this client should be on a different server.
@@ -41,21 +37,45 @@ pub struct Session {
     pub redirect_target: Arc<std::sync::Mutex<Option<String>>>,
 }
 
+impl ChannelState {
+    pub fn new() -> Self {
+        Self {
+            last_backend_seq: Arc::new(AtomicU32::new(0)),
+            last_client_seq: Arc::new(AtomicU32::new(0)),
+            channel_challenge: Arc::new(AtomicU32::new(0)),
+            pending_retry: Arc::new(AtomicBool::new(false)),
+            steam_id_64: Arc::new(AtomicU64::new(0)),
+            needs_redirect: Arc::new(AtomicBool::new(false)),
+            redirect_target: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+}
+
+impl Default for ChannelState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct Session {
+    pub client_addr: SocketAddr,
+    pub backend_addr: SocketAddr,
+    pub backend_name: String,
+    pub backend_socket: Arc<UdpSocket>,
+    relay_task: JoinHandle<()>,
+    pub connected_at: Instant,
+    pub last_activity: Instant,
+    pub channel: ChannelState,
+}
+
 impl Session {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         client_addr: SocketAddr,
         backend_addr: SocketAddr,
         backend_name: String,
         backend_socket: Arc<UdpSocket>,
         relay_task: JoinHandle<()>,
-        last_backend_seq: Arc<AtomicU32>,
-        last_client_seq: Arc<AtomicU32>,
-        channel_challenge: Arc<AtomicU32>,
-        pending_retry: Arc<AtomicBool>,
-        steam_id_64: Arc<AtomicU64>,
-        needs_redirect: Arc<AtomicBool>,
-        redirect_target: Arc<std::sync::Mutex<Option<String>>>,
+        channel: ChannelState,
     ) -> Self {
         let now = Instant::now();
         Self {
@@ -66,13 +86,7 @@ impl Session {
             relay_task,
             connected_at: now,
             last_activity: now,
-            last_backend_seq,
-            last_client_seq,
-            channel_challenge,
-            pending_retry,
-            steam_id_64,
-            needs_redirect,
-            redirect_target,
+            channel,
         }
     }
 }
@@ -91,7 +105,7 @@ impl std::fmt::Debug for Session {
             .field("backend_name", &self.backend_name)
             .field("connected_at", &self.connected_at)
             .field("last_activity", &self.last_activity)
-            .field("pending_retry", &self.pending_retry.load(Ordering::Relaxed))
+            .field("pending_retry", &self.channel.pending_retry.load(Ordering::Relaxed))
             .finish()
     }
 }
@@ -177,61 +191,61 @@ impl SessionStore {
     pub fn get_last_backend_seq_atomic(&self, client_addr: &SocketAddr) -> Option<Arc<AtomicU32>> {
         self.inner
             .get(client_addr)
-            .map(|s| s.last_backend_seq.clone())
+            .map(|s| s.channel.last_backend_seq.clone())
     }
 
     pub fn get_channel_challenge(&self, client_addr: &SocketAddr) -> u32 {
         self.inner
             .get(client_addr)
-            .map(|s| s.channel_challenge.load(Ordering::Relaxed))
+            .map(|s| s.channel.channel_challenge.load(Ordering::Relaxed))
             .unwrap_or(0)
     }
 
     pub fn set_pending_retry(&self, client_addr: &SocketAddr, pending: bool) {
         if let Some(session) = self.inner.get(client_addr) {
-            session.pending_retry.store(pending, Ordering::Release);
+            session.channel.pending_retry.store(pending, Ordering::Release);
         }
     }
 
     pub fn is_pending_retry(&self, client_addr: &SocketAddr) -> bool {
         self.inner
             .get(client_addr)
-            .map(|s| s.pending_retry.load(Ordering::Acquire))
+            .map(|s| s.channel.pending_retry.load(Ordering::Acquire))
             .unwrap_or(false)
     }
 
     pub fn set_steam_id(&self, client_addr: &SocketAddr, steam_id: u64) {
         if let Some(session) = self.inner.get(client_addr) {
-            session.steam_id_64.store(steam_id, Ordering::Release);
+            session.channel.steam_id_64.store(steam_id, Ordering::Release);
         }
     }
 
     pub fn get_steam_id(&self, client_addr: &SocketAddr) -> u64 {
         self.inner
             .get(client_addr)
-            .map(|s| s.steam_id_64.load(Ordering::Acquire))
+            .map(|s| s.channel.steam_id_64.load(Ordering::Acquire))
             .unwrap_or(0)
     }
 
     pub fn set_needs_redirect(&self, client_addr: &SocketAddr, target: String) {
         if let Some(session) = self.inner.get(client_addr) {
-            *session.redirect_target.lock().unwrap() = Some(target);
-            session.needs_redirect.store(true, Ordering::Release);
+            *session.channel.redirect_target.lock().unwrap() = Some(target);
+            session.channel.needs_redirect.store(true, Ordering::Release);
         }
     }
 
     pub fn needs_redirect(&self, client_addr: &SocketAddr) -> bool {
         self.inner
             .get(client_addr)
-            .map(|s| s.needs_redirect.load(Ordering::Acquire))
+            .map(|s| s.channel.needs_redirect.load(Ordering::Acquire))
             .unwrap_or(false)
     }
 
     pub fn take_redirect_target(&self, client_addr: &SocketAddr) -> Option<String> {
         let session = self.inner.get(client_addr)?;
-        if session.needs_redirect.load(Ordering::Acquire) {
-            session.needs_redirect.store(false, Ordering::Release);
-            session.redirect_target.lock().unwrap().take()
+        if session.channel.needs_redirect.load(Ordering::Acquire) {
+            session.channel.needs_redirect.store(false, Ordering::Release);
+            session.channel.redirect_target.lock().unwrap().take()
         } else {
             None
         }
@@ -240,7 +254,7 @@ impl SessionStore {
     pub fn get_needs_redirect_atomic(&self, client_addr: &SocketAddr) -> Option<Arc<AtomicBool>> {
         self.inner
             .get(client_addr)
-            .map(|s| s.needs_redirect.clone())
+            .map(|s| s.channel.needs_redirect.clone())
     }
 
     pub fn get_redirect_target_lock(
@@ -249,7 +263,7 @@ impl SessionStore {
     ) -> Option<Arc<std::sync::Mutex<Option<String>>>> {
         self.inner
             .get(client_addr)
-            .map(|s| s.redirect_target.clone())
+            .map(|s| s.channel.redirect_target.clone())
     }
 
     /// Store a transfer intent: when a client reconnects from this IP,
@@ -337,7 +351,7 @@ impl SessionStore {
             // Mid-transfer sessions are idle by design (client is reconnecting),
             // but they still need a deadline: if the client never comes back the
             // session would stay forever.  Use transfer_timeout for these.
-            if entry.value().pending_retry.load(Ordering::Relaxed) {
+            if entry.value().channel.pending_retry.load(Ordering::Relaxed) {
                 if idle >= transfer_timeout {
                     tracing::info!(
                         "Reaping zombie transfer session {} → {} (idle {:.1}s, transfer timeout {:.1}s)",
@@ -382,7 +396,7 @@ impl SessionStore {
     pub fn find_by_steam_id(&self, steam_id_64: u64) -> Option<SocketAddr> {
         self.inner
             .iter()
-            .find(|entry| entry.value().steam_id_64.load(Ordering::Acquire) == steam_id_64)
+            .find(|entry| entry.value().channel.steam_id_64.load(Ordering::Acquire) == steam_id_64)
             .map(|entry| *entry.key())
     }
 

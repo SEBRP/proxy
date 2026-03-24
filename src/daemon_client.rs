@@ -15,7 +15,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use tokio::net::UdpSocket;
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Identity};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, info, warn};
 
 use crate::config::{Config, DaemonConfig};
 use crate::proto;
@@ -130,17 +130,12 @@ impl DaemonClientHandle {
 // ── Spawn ────────────────────────────────────────────────────────────
 
 /// Create the handle and spawn the background gRPC client thread.
-///
-/// Returns `None` if `[daemon]` is not configured.
 pub fn spawn_daemon_client(
     config: Arc<ArcSwap<Config>>,
     state: Arc<ProxyState>,
     sessions: SessionStore,
     listener: Arc<UdpSocket>,
-) -> Option<DaemonClientHandle> {
-    let cfg = config.load();
-    cfg.daemon.as_ref()?;
-
+) -> DaemonClientHandle {
     let (report_tx, report_rx) = tokio::sync::mpsc::unbounded_channel();
 
     let handle = DaemonClientHandle {
@@ -163,7 +158,7 @@ pub fn spawn_daemon_client(
         .expect("Failed to spawn daemon-client thread");
 
     info!("Daemon client thread spawned");
-    Some(handle)
+    handle
 }
 
 // ── Main loop (runs on dedicated OS thread via block_on) ─────────────
@@ -183,14 +178,7 @@ async fn daemon_client_loop(
         }
 
         let cfg = config.load();
-        let daemon_cfg = match cfg.daemon.as_ref() {
-            Some(c) => c.clone(),
-            None => {
-                warn!("Daemon client: [daemon] section missing from config");
-                handle.set_status(DaemonClientStatus::Error);
-                return;
-            }
-        };
+        let daemon_cfg = cfg.daemon.clone();
 
         handle.set_status(DaemonClientStatus::Connecting);
         info!("Daemon client: connecting to {}", daemon_cfg.address);
@@ -588,11 +576,11 @@ async fn disconnect_backend_clients(
         }
         if let Some(session) = sessions.get_session(client_addr) {
             let out_seq = session
-                .last_backend_seq
+                .channel.last_backend_seq
                 .load(Ordering::Relaxed)
                 .wrapping_add(1);
-            let in_ack = session.last_client_seq.load(Ordering::Relaxed);
-            let chal = session.channel_challenge.load(Ordering::Relaxed);
+            let in_ack = session.channel.last_client_seq.load(Ordering::Relaxed);
+            let chal = session.channel.channel_challenge.load(Ordering::Relaxed);
 
             let pkt = build_channel_disconnect(out_seq, in_ack, &reason, chal);
             let _ = listener.send_to(&pkt, *client_addr).await;

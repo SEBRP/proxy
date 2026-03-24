@@ -1,6 +1,6 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
@@ -22,7 +22,7 @@ use crate::proxy_state::ProxyState;
 use crate::rate_limiter::{CLEANUP_INTERVAL, ENTRY_TTL, RateLimiter};
 use crate::relay::spawn_backend_relay;
 use crate::routing::{self, ResolveResult, RoutingState};
-use crate::session::{Session, SessionStore};
+use crate::session::{ChannelState, Session, SessionStore};
 use crate::steam_auth::SteamAuthHandle;
 
 /// Prevents trivially spoofed C2S_CONNECT from triggering the reject popup.
@@ -308,13 +308,13 @@ impl Proxy {
                     Packet::Channel => {
                         if let Some(session) = sessions.get_session(&src_addr) {
                             session
-                                .last_client_seq
+                                .channel.last_client_seq
                                 .store(read_seq(data), Ordering::Release);
 
-                            // Post-injection fixup: Client→Backend ACK must
+                            // Post-injection fixup: Client->Backend ACK must
                             // be decremented by 1 to undo the extra seq the
                             // client saw from the injected retry packet.
-                            if session.pending_retry.load(Ordering::Acquire) {
+                            if session.channel.pending_retry.load(Ordering::Acquire) {
                                 let ack = read_ack(data);
                                 write_ack(data, ack.wrapping_sub(1));
                             }
@@ -515,13 +515,7 @@ impl Proxy {
             let backend_socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
             let local_port = backend_socket.local_addr()?.port();
 
-            let last_backend_seq = Arc::new(AtomicU32::new(0));
-            let last_client_seq = Arc::new(AtomicU32::new(0));
-            let channel_challenge = Arc::new(AtomicU32::new(0));
-            let pending_retry = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let needs_redirect = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let redirect_target = Arc::new(std::sync::Mutex::new(None::<String>));
-            let steam_id_64 = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let channel = ChannelState::new();
             let relay_task = spawn_backend_relay(
                 backend_socket.clone(),
                 listener.clone(),
@@ -529,13 +523,7 @@ impl Proxy {
                 backend_addr,
                 backend_name.clone(),
                 sessions.clone(),
-                last_backend_seq.clone(),
-                channel_challenge.clone(),
-                pending_retry.clone(),
-                needs_redirect.clone(),
-                redirect_target.clone(),
-                last_client_seq.clone(),
-                steam_id_64.clone(),
+                channel.clone(),
                 routing.clone(),
                 daemon_client.clone(),
             );
@@ -546,13 +534,7 @@ impl Proxy {
                 backend_name.clone(),
                 backend_socket.clone(),
                 relay_task,
-                last_backend_seq,
-                last_client_seq,
-                channel_challenge,
-                pending_retry,
-                steam_id_64,
-                needs_redirect,
-                redirect_target,
+                channel,
             );
 
             let is_new = sessions.insert(session);

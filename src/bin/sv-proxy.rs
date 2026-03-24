@@ -18,10 +18,8 @@ use multi_server_common::log_buffer::{LogBuffer, TuiLogLayer};
 use sv_proxy::ProxyState;
 use sv_proxy::config::Config;
 use sv_proxy::daemon_client::spawn_daemon_client;
-use sv_proxy::health::spawn_health_checker;
 use sv_proxy::protocol::build_channel_disconnect;
 use sv_proxy::proxy::Proxy;
-use sv_proxy::proxy_state::BackendServerInfo;
 use sv_proxy::session::SessionStore;
 use sv_proxy::steam_auth;
 use sv_proxy::transfer::TransferEngine;
@@ -77,29 +75,8 @@ async fn main() -> Result<()> {
 
     let state = Arc::new(ProxyState::new());
 
-    // In legacy mode, seed ProxyState from [[server]] entries in config.
-    if !config.is_daemon_mode() {
-        for sc in &config.servers {
-            let addr: std::net::SocketAddr = sc
-                .address
-                .parse()
-                .expect("server address must be a valid SocketAddr");
-            state.upsert_server(BackendServerInfo {
-                server_id: sc.name.clone(),
-                address: addr,
-                max_players: sc.max_players as i32,
-                player_count: 0,
-                bot_count: 0,
-                online: false,
-                password: sc.password.clone(),
-            });
-            if sc.default {
-                state.set_default_server_id(&sc.name);
-            }
-        }
-        state.set_offline_message(
-            &config.proxy.offline_message.clone().unwrap_or_default(),
-        );
+    if let Some(ref msg) = config.proxy.offline_message {
+        state.set_offline_message(msg);
     }
 
     let config = Arc::new(ArcSwap::new(Arc::new(config)));
@@ -128,11 +105,11 @@ async fn main() -> Result<()> {
                 metrics::counter!("sessions_reaped_total").increment(expired.len() as u64);
                 for (client_addr, session) in &expired {
                     let out_seq = session
-                        .last_backend_seq
+                        .channel.last_backend_seq
                         .load(Ordering::Relaxed)
                         .wrapping_add(1);
-                    let in_ack = session.last_client_seq.load(Ordering::Relaxed);
-                    let chal = session.channel_challenge.load(Ordering::Relaxed);
+                    let in_ack = session.channel.last_client_seq.load(Ordering::Relaxed);
+                    let chal = session.channel.channel_challenge.load(Ordering::Relaxed);
                     // Notify client
                     let pkt = build_channel_disconnect(out_seq, in_ack, "Timed out", chal);
                     let _ = reaper_listener.send_to(&pkt, *client_addr).await;
@@ -155,25 +132,13 @@ async fn main() -> Result<()> {
         proxy.set_steam_auth(sh.clone());
     }
 
-    // In daemon mode: connect to daemon for server state.
-    // In legacy mode: run the health checker polling loop.
     let daemon_handle = spawn_daemon_client(
         config.clone(),
         state.clone(),
         sessions.clone(),
         listener.clone(),
     );
-    if let Some(ref dh) = daemon_handle {
-        proxy.set_daemon_client(dh.clone());
-    }
-    if !config.load().is_daemon_mode() {
-        let _health_handle = spawn_health_checker(
-            config.clone(),
-            sessions.clone(),
-            listener.clone(),
-            state.clone(),
-        );
-    }
+    proxy.set_daemon_client(daemon_handle.clone());
 
     if is_tty {
         let transfer_engine = TransferEngine::new(
@@ -281,11 +246,11 @@ async fn disconnect_all_clients(sessions: &SessionStore, listener: &Arc<UdpSocke
     for client_addr in &clients {
         if let Some(session) = sessions.get_session(client_addr) {
             let out_seq = session
-                .last_backend_seq
+                .channel.last_backend_seq
                 .load(Ordering::Relaxed)
                 .wrapping_add(1);
-            let in_ack = session.last_client_seq.load(Ordering::Relaxed);
-            let chal = session.channel_challenge.load(Ordering::Relaxed);
+            let in_ack = session.channel.last_client_seq.load(Ordering::Relaxed);
+            let chal = session.channel.channel_challenge.load(Ordering::Relaxed);
             // Notify client
             let pkt = build_channel_disconnect(out_seq, in_ack, reason, chal);
             let _ = listener.send_to(&pkt, *client_addr).await;

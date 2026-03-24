@@ -1,25 +1,14 @@
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     pub proxy: ProxyConfig,
-    /// Backend servers — only needed in legacy mode (no `[daemon]`).
-    /// When a daemon is configured, server info comes from the daemon
-    /// and this section is ignored.
-    #[serde(default, rename = "server")]
-    pub servers: Vec<ServerConfig>,
-    /// Connector daemon connection.  When present, the proxy receives
-    /// server list, routing rules, and health status from the daemon
-    /// instead of using static `[[server]]` entries and local health
-    /// checks.
-    #[serde(default)]
-    pub daemon: Option<DaemonConfig>,
+    /// Connector daemon connection.
+    pub daemon: DaemonConfig,
     /// Optional Steam Game Server registration.  When enabled the proxy
     /// registers itself with Steam so it appears in the server browser.
-    /// No actual game server is spawned — the Steamworks SDK handles
-    /// heartbeats and A2S query responses directly.
     #[serde(default)]
     pub steam_auth: Option<SteamAuthConfig>,
 }
@@ -34,12 +23,6 @@ pub struct ProxyConfig {
     pub session_timeout: u64,
     #[serde(default = "default_relay_workers")]
     pub relay_workers: u32,
-    /// Only used in legacy mode (no daemon). Ignored when daemon is configured.
-    #[serde(default = "default_health_check_interval")]
-    pub health_check_interval: u64,
-    /// Only used in legacy mode (no daemon). Ignored when daemon is configured.
-    #[serde(default = "default_health_check_failures")]
-    pub health_check_failures: u32,
     #[serde(default = "default_rate_limit_per_ip")]
     pub rate_limit_per_ip: u32,
     /// How long (in seconds) a transfer intent stays valid after the proxy
@@ -55,8 +38,8 @@ pub struct ProxyConfig {
     #[serde(default)]
     pub log_dir: Option<String>,
     /// Message shown to clients who try to connect when all backends are offline.
-    /// Displayed as a popup dialog in GMod. Defaults to a generic offline message.
-    /// In daemon mode, this is overridden by the daemon-provided offline_message.
+    /// Displayed as a popup dialog in GMod. Overridden by the daemon-provided
+    /// offline_message once connected.
     #[serde(default)]
     pub offline_message: Option<String>,
 }
@@ -66,14 +49,6 @@ fn default_session_timeout() -> u64 {
 }
 
 fn default_relay_workers() -> u32 {
-    3
-}
-
-fn default_health_check_interval() -> u64 {
-    10
-}
-
-fn default_health_check_failures() -> u32 {
     3
 }
 
@@ -180,119 +155,16 @@ impl SteamAuthConfig {
     }
 }
 
-// ── Server config (legacy mode) ──────────────────────────────────────
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct ServerConfig {
-    pub name: String,
-    pub address: String,
-    #[serde(default)]
-    pub default: bool,
-    pub max_players: u32,
-
-    /// Lets you password-protect backends from direct joins while
-    /// keeping the proxy seamless for players.
-    #[serde(default)]
-    pub password: Option<String>,
-
-    /// Resolved at config load time via DNS. Avoids repeated lookups on the hot path.
-    #[serde(skip)]
-    pub addr: Option<SocketAddr>,
-}
-
 impl Config {
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
-        let mut config: Config = multi_server_common::config::load_config(path)?;
-        config.resolve_addresses()?;
-        config.validate()?;
+        let config: Config = multi_server_common::config::load_config(path)?;
         Ok(config)
     }
 
     pub fn parse(content: &str) -> anyhow::Result<Self> {
-        let mut config: Config = toml::from_str(content)
+        let config: Config = toml::from_str(content)
             .map_err(|e| anyhow::anyhow!("Failed to parse config: {}", e))?;
-        config.resolve_addresses()?;
-        config.validate()?;
         Ok(config)
-    }
-
-    fn resolve_addresses(&mut self) -> anyhow::Result<()> {
-        for server in &mut self.servers {
-            let addr = server
-                .address
-                .to_socket_addrs()
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "Failed to resolve address '{}' for server '{}': {}",
-                        server.address,
-                        server.name,
-                        e
-                    )
-                })?
-                .next()
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Address '{}' for server '{}' resolved to no addresses",
-                        server.address,
-                        server.name,
-                    )
-                })?;
-            server.addr = Some(addr);
-        }
-        Ok(())
-    }
-
-    pub fn validate(&self) -> anyhow::Result<()> {
-        // In daemon mode, servers come from the daemon — no static list needed.
-        if self.daemon.is_some() {
-            return Ok(());
-        }
-
-        // Legacy mode: require at least one server with exactly one default.
-        if self.servers.is_empty() {
-            anyhow::bail!(
-                "Either [daemon] must be configured or at least one [[server]] must be defined"
-            );
-        }
-
-        let default_count = self.servers.iter().filter(|s| s.default).count();
-        if default_count == 0 {
-            anyhow::bail!("Exactly one server must have default = true");
-        }
-        if default_count > 1 {
-            anyhow::bail!("Only one server can have default = true");
-        }
-
-        let mut names = std::collections::HashSet::new();
-        for server in &self.servers {
-            if !names.insert(&server.name) {
-                anyhow::bail!("Duplicate server name: {}", server.name);
-            }
-        }
-
-        let mut addrs = std::collections::HashSet::new();
-        for server in &self.servers {
-            if !addrs.insert(&server.address) {
-                anyhow::bail!("Duplicate server address: {}", server.address);
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Returns `true` if the proxy should connect to a daemon for
-    /// server list and health info (as opposed to using static config).
-    pub fn is_daemon_mode(&self) -> bool {
-        self.daemon.is_some()
-    }
-
-    /// Returns the server marked `default = true`.
-    ///
-    /// # Panics
-    /// Panics if no server has `default = true`.  Only valid in legacy
-    /// mode after [`validate()`](Self::validate) succeeds.
-    pub fn default_server(&self) -> &ServerConfig {
-        self.servers.iter().find(|s| s.default).unwrap()
     }
 
     /// Attempt to reload a config file into an existing `ArcSwap`. On
@@ -306,19 +178,5 @@ impl Config {
         let new = Self::load(path)?;
         store.store(std::sync::Arc::new(new));
         Ok(())
-    }
-}
-
-impl ServerConfig {
-    /// Returns the resolved socket address.
-    ///
-    /// # Panics
-    /// Panics if addresses have not been resolved yet.  Always use
-    /// [`Config::load()`] or [`Config::parse()`] which call
-    /// `resolve_addresses()` before returning.
-    #[inline]
-    pub fn socket_addr(&self) -> SocketAddr {
-        self.addr
-            .expect("ServerConfig::addr not resolved — use Config::load()")
     }
 }
