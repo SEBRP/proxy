@@ -5,8 +5,17 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     pub proxy: ProxyConfig,
-    #[serde(rename = "server")]
+    /// Backend servers — only needed in legacy mode (no `[daemon]`).
+    /// When a daemon is configured, server info comes from the daemon
+    /// and this section is ignored.
+    #[serde(default, rename = "server")]
     pub servers: Vec<ServerConfig>,
+    /// Connector daemon connection.  When present, the proxy receives
+    /// server list, routing rules, and health status from the daemon
+    /// instead of using static `[[server]]` entries and local health
+    /// checks.
+    #[serde(default)]
+    pub daemon: Option<DaemonConfig>,
     /// Optional Steam Game Server registration.  When enabled the proxy
     /// registers itself with Steam so it appears in the server browser.
     /// No actual game server is spawned — the Steamworks SDK handles
@@ -25,8 +34,10 @@ pub struct ProxyConfig {
     pub session_timeout: u64,
     #[serde(default = "default_relay_workers")]
     pub relay_workers: u32,
+    /// Only used in legacy mode (no daemon). Ignored when daemon is configured.
     #[serde(default = "default_health_check_interval")]
     pub health_check_interval: u64,
+    /// Only used in legacy mode (no daemon). Ignored when daemon is configured.
     #[serde(default = "default_health_check_failures")]
     pub health_check_failures: u32,
     #[serde(default = "default_rate_limit_per_ip")]
@@ -45,6 +56,7 @@ pub struct ProxyConfig {
     pub log_dir: Option<String>,
     /// Message shown to clients who try to connect when all backends are offline.
     /// Displayed as a popup dialog in GMod. Defaults to a generic offline message.
+    /// In daemon mode, this is overridden by the daemon-provided offline_message.
     #[serde(default)]
     pub offline_message: Option<String>,
 }
@@ -72,6 +84,34 @@ fn default_rate_limit_per_ip() -> u32 {
 fn default_transfer_intent_ttl() -> u64 {
     15
 }
+
+// ── Daemon config ────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DaemonConfig {
+    /// Daemon gRPC address (e.g. `"127.0.0.1:50052"`).
+    pub address: String,
+    /// Unique identifier for this proxy instance.
+    pub proxy_id: String,
+    /// TLS configuration. When omitted, connects without TLS (for
+    /// local Docker networks).
+    #[serde(default)]
+    pub tls: Option<DaemonTlsConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DaemonTlsConfig {
+    /// Path to the CA certificate (PEM) that signed the daemon's cert.
+    pub ca_cert: String,
+    /// Path to the proxy's client certificate (PEM).
+    pub cert: String,
+    /// Path to the proxy's private key (PEM).
+    pub key: String,
+    /// Expected server name in the daemon's certificate.
+    pub server_name: String,
+}
+
+// ── Steam auth config ────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SteamAuthConfig {
@@ -140,6 +180,8 @@ impl SteamAuthConfig {
     }
 }
 
+// ── Server config (legacy mode) ──────────────────────────────────────
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ServerConfig {
     pub name: String,
@@ -201,8 +243,16 @@ impl Config {
     }
 
     pub fn validate(&self) -> anyhow::Result<()> {
+        // In daemon mode, servers come from the daemon — no static list needed.
+        if self.daemon.is_some() {
+            return Ok(());
+        }
+
+        // Legacy mode: require at least one server with exactly one default.
         if self.servers.is_empty() {
-            anyhow::bail!("At least one [[server]] must be defined");
+            anyhow::bail!(
+                "Either [daemon] must be configured or at least one [[server]] must be defined"
+            );
         }
 
         let default_count = self.servers.iter().filter(|s| s.default).count();
@@ -230,11 +280,17 @@ impl Config {
         Ok(())
     }
 
+    /// Returns `true` if the proxy should connect to a daemon for
+    /// server list and health info (as opposed to using static config).
+    pub fn is_daemon_mode(&self) -> bool {
+        self.daemon.is_some()
+    }
+
     /// Returns the server marked `default = true`.
     ///
     /// # Panics
-    /// Panics if no server has `default = true`.  This is guaranteed after
-    /// [`validate()`](Self::validate) succeeds.
+    /// Panics if no server has `default = true`.  Only valid in legacy
+    /// mode after [`validate()`](Self::validate) succeeds.
     pub fn default_server(&self) -> &ServerConfig {
         self.servers.iter().find(|s| s.default).unwrap()
     }

@@ -10,16 +10,18 @@ use tokio::net::UdpSocket;
 use tracing::{debug, info, warn};
 
 use crate::config::Config;
-use crate::health::{ServerHealthMap, ServerStatus};
+use crate::daemon_client::DaemonClientHandle;
 use crate::protocol::{
     MAX_PACKET_SIZE, OobType, Packet, build_a2s_info_response,
     build_oob_reject_with_challenge, build_s2c_challenge, classify, describe_packet,
     extract_connect_challenge, extract_getchallenge_client_challenge,
-    hex_prefix, inject_connect_password, oob_type, read_ack, read_seq, rewrite_info_port,
-    sniff_disconnect, write_ack,
+    extract_steam_id_64_from_packet, hex_prefix, inject_connect_password, oob_type, read_ack,
+    read_seq, rewrite_info_port, sniff_disconnect, write_ack,
 };
+use crate::proxy_state::ProxyState;
 use crate::rate_limiter::{CLEANUP_INTERVAL, ENTRY_TTL, RateLimiter};
 use crate::relay::spawn_backend_relay;
+use crate::routing::{self, ResolveResult, RoutingState};
 use crate::session::{Session, SessionStore};
 use crate::steam_auth::SteamAuthHandle;
 
@@ -32,12 +34,14 @@ type PendingChallenges = Arc<DashMap<IpAddr, (i32, i32, Instant)>>;
 
 pub struct Proxy {
     config: Arc<ArcSwap<Config>>,
+    state: Arc<ProxyState>,
     sessions: SessionStore,
+    routing: RoutingState,
     listener: Arc<UdpSocket>,
     query_socket: Arc<UdpSocket>,
     rate_limiter: Arc<RateLimiter>,
-    health_map: ServerHealthMap,
     steam_auth: Option<SteamAuthHandle>,
+    daemon_client: Option<DaemonClientHandle>,
     pending_challenges: PendingChallenges,
 }
 
@@ -55,7 +59,7 @@ impl Proxy {
     pub async fn new(
         config: Arc<ArcSwap<Config>>,
         sessions: SessionStore,
-        health_map: ServerHealthMap,
+        state: Arc<ProxyState>,
     ) -> Result<Self> {
         let cfg = config.load();
         let bind_addr = cfg.proxy.bind;
@@ -69,12 +73,14 @@ impl Proxy {
 
         Ok(Self {
             config,
+            state,
             sessions,
+            routing: RoutingState::new(),
             listener: Arc::new(listener),
             query_socket: Arc::new(query_socket),
             rate_limiter,
-            health_map,
             steam_auth: None,
+            daemon_client: None,
             pending_challenges: Arc::new(DashMap::new()),
         })
     }
@@ -83,8 +89,16 @@ impl Proxy {
         self.listener.clone()
     }
 
+    pub fn routing(&self) -> RoutingState {
+        self.routing.clone()
+    }
+
     pub fn set_steam_auth(&mut self, handle: SteamAuthHandle) {
         self.steam_auth = Some(handle);
+    }
+
+    pub fn set_daemon_client(&mut self, handle: DaemonClientHandle) {
+        self.daemon_client = Some(handle);
     }
 
     pub async fn run(&self) -> Result<()> {
@@ -105,12 +119,26 @@ impl Proxy {
         let pc = self.pending_challenges.clone();
         let sessions_for_cleanup = self.sessions.clone();
         let config_for_cleanup = self.config.clone();
+        let routing_for_cleanup = self.routing.clone();
+        let state_for_cache_age = self.state.clone();
         join_set.spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
                 pc.retain(|_, (_, _, issued_at)| issued_at.elapsed() < OFFLINE_CHALLENGE_TTL);
                 let ttl = Duration::from_secs(config_for_cleanup.load().proxy.transfer_intent_ttl);
                 sessions_for_cleanup.expire_transfer_intents(ttl);
+                routing_for_cleanup.expire_triage();
+
+                // Update daemon cache age metric.
+                let last_ms = state_for_cache_age.last_update_epoch_ms();
+                if last_ms > 0 {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    let age_secs = (now_ms.saturating_sub(last_ms)) as f64 / 1000.0;
+                    metrics::gauge!("daemon_cache_age_seconds").set(age_secs);
+                }
             }
         });
 
@@ -118,10 +146,12 @@ impl Proxy {
             let listener = self.listener.clone();
             let sessions = self.sessions.clone();
             let config = self.config.clone();
+            let state = self.state.clone();
+            let routing = self.routing.clone();
             let query_socket = self.query_socket.clone();
             let rate_limiter = self.rate_limiter.clone();
-            let health_map = self.health_map.clone();
             let steam_auth = self.steam_auth.clone();
+            let daemon_client = self.daemon_client.clone();
             let pending_challenges = self.pending_challenges.clone();
             join_set.spawn(async move {
                 if let Err(e) = Self::relay_worker(
@@ -129,10 +159,12 @@ impl Proxy {
                     listener,
                     sessions,
                     config,
+                    state,
+                    routing,
                     query_socket,
                     rate_limiter,
-                    health_map,
                     steam_auth,
+                    daemon_client,
                     pending_challenges,
                 )
                 .await
@@ -147,15 +179,18 @@ impl Proxy {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn relay_worker(
         id: usize,
         listener: Arc<UdpSocket>,
         sessions: SessionStore,
         config: Arc<ArcSwap<Config>>,
+        state: Arc<ProxyState>,
+        routing: RoutingState,
         query_socket: Arc<UdpSocket>,
         rate_limiter: Arc<RateLimiter>,
-        health_map: ServerHealthMap,
         steam_auth: Option<SteamAuthHandle>,
+        daemon_client: Option<DaemonClientHandle>,
         pending_challenges: PendingChallenges,
     ) -> Result<()> {
         let mut buf = [0u8; MAX_PACKET_SIZE];
@@ -216,19 +251,47 @@ impl Proxy {
                             src_addr,
                             describe_packet(data),
                         );
+
+                        // Extract SteamID64 from auth ticket.
+                        if let Some(steam_id) = extract_steam_id_64_from_packet(data) {
+                            debug!("Extracted SteamID64 {} from {}", steam_id, src_addr);
+                            sessions.set_steam_id(&src_addr, steam_id);
+                            routing.insert_triage(src_addr.ip(), steam_id);
+                            metrics::counter!("steamid_extractions_total", "result" => "ok")
+                                .increment(1);
+
+                            // Check routing rules for mismatch.
+                            if let Some(session) = sessions.get_session(&src_addr) {
+                                if let Some(target) = routing::check_routing_mismatch(
+                                    steam_id,
+                                    &session.backend_name,
+                                    &state,
+                                ) {
+                                    info!(
+                                        "Routing mismatch for {} (SteamID {}) — current: {}, target: {}",
+                                        src_addr, steam_id, session.backend_name, target
+                                    );
+                                    drop(session);
+                                    sessions.set_needs_redirect(&src_addr, target);
+                                }
+                            }
+                        } else {
+                            debug!("Failed to extract SteamID64 from {} — routing to default", src_addr);
+                            metrics::counter!("steamid_extractions_total", "result" => "fail")
+                                .increment(1);
+                        }
+
                         // Inject backend password if configured.
                         if let Some(backend_addr) = sessions.get_backend_addr(&src_addr) {
-                            let cfg = config.load();
-                            if let Some(server) =
-                                cfg.servers.iter().find(|s| s.socket_addr() == backend_addr)
-                            {
+                            if let Some(server) = state.get_server_by_addr(backend_addr) {
                                 if let Some(ref pw) = server.password {
                                     if let Some(pkt) = inject_connect_password(data, pw) {
                                         debug!(
                                             "Injected password for {} → {}",
-                                            src_addr, server.name
+                                            src_addr, server.server_id
                                         );
                                         pw_injected = Some(pkt);
+                                        metrics::counter!("password_injections_total").increment(1);
                                     }
                                 }
                             }
@@ -327,7 +390,7 @@ impl Proxy {
                     if !handled_by_steam {
                         Self::handle_stateless_query(
                             &listener,
-                            &config,
+                            &state,
                             &query_socket,
                             data,
                             src_addr,
@@ -357,12 +420,9 @@ impl Proxy {
                             if let Some(echoed) = extract_connect_challenge(data) {
                                 if echoed == server_challenge {
                                     pending_challenges.remove(&src_addr.ip());
-                                    let cfg = config.load();
-                                    let msg = cfg.proxy.offline_message.as_deref().unwrap_or(
-                                        "The server is currently offline. Please try again later.",
-                                    );
+                                    let msg = state.offline_message();
                                     let reject =
-                                        build_oob_reject_with_challenge(client_challenge, msg);
+                                        build_oob_reject_with_challenge(client_challenge, &msg);
                                     let _ = listener.send_to(&reject, src_addr).await;
                                     info!("Sent offline reject popup to {}", src_addr);
                                     metrics::counter!("connections_rejected_offline_total")
@@ -406,43 +466,17 @@ impl Proxy {
             // ── New client connection ──────────────────────────────────
             let cfg = config.load();
 
-            // Check if this client has a pending transfer intent.
             let intent_ttl = Duration::from_secs(cfg.proxy.transfer_intent_ttl);
-            let target_server = if let Some((target_name, switch_time)) =
-                sessions.take_transfer_intent(src_addr.ip(), intent_ttl)
-            {
-                info!(
-                    "Transfer intent found for {} → {} (switch time: {:.1}s)",
-                    src_addr, target_name, switch_time.as_secs_f64()
-                );
-                metrics::counter!("transfer_intents_consumed_total", "target" => target_name.clone()).increment(1);
-                metrics::histogram!("transfer_switch_seconds", "target" => target_name.clone()).record(switch_time.as_secs_f64());
-                cfg.servers.iter().find(|s| s.name == target_name)
-            } else {
-                None
+            let resolve = routing::resolve_backend(
+                &src_addr, &sessions, &state, &routing, intent_ttl,
+            );
+
+            let target = match resolve {
+                ResolveResult::Server(s) => Some(s),
+                ResolveResult::Reject => None,
             };
 
-            // Fall back to default/online backend selection.
-            let target_server = target_server.or_else(|| {
-                let default = cfg.default_server();
-                let status = health_map
-                    .get(&default.name)
-                    .map(|v| *v)
-                    .unwrap_or(ServerStatus::Unknown);
-
-                if status == ServerStatus::Offline {
-                    cfg.servers.iter().find(|s| {
-                        health_map
-                            .get(&s.name)
-                            .map(|v| *v == ServerStatus::Online)
-                            .unwrap_or(false)
-                    })
-                } else {
-                    Some(default)
-                }
-            });
-
-            let Some(target_server) = target_server else {
+            let Some(target) = target else {
                 warn!(
                     "Rejecting connection from {} — all servers offline",
                     src_addr
@@ -467,8 +501,8 @@ impl Proxy {
                 continue;
             };
 
-            let backend_addr = target_server.socket_addr();
-            let backend_name = target_server.name.clone();
+            let backend_addr = target.address;
+            let backend_name = target.server_id.clone();
 
             if sessions.active_count() as u32 >= cfg.proxy.max_players {
                 warn!(
@@ -482,17 +516,28 @@ impl Proxy {
             let local_port = backend_socket.local_addr()?.port();
 
             let last_backend_seq = Arc::new(AtomicU32::new(0));
+            let last_client_seq = Arc::new(AtomicU32::new(0));
             let channel_challenge = Arc::new(AtomicU32::new(0));
             let pending_retry = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let needs_redirect = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let redirect_target = Arc::new(std::sync::Mutex::new(None::<String>));
+            let steam_id_64 = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let relay_task = spawn_backend_relay(
                 backend_socket.clone(),
                 listener.clone(),
                 src_addr,
                 backend_addr,
+                backend_name.clone(),
                 sessions.clone(),
                 last_backend_seq.clone(),
                 channel_challenge.clone(),
                 pending_retry.clone(),
+                needs_redirect.clone(),
+                redirect_target.clone(),
+                last_client_seq.clone(),
+                steam_id_64.clone(),
+                routing.clone(),
+                daemon_client.clone(),
             );
 
             let session = Session::new(
@@ -502,8 +547,12 @@ impl Proxy {
                 backend_socket.clone(),
                 relay_task,
                 last_backend_seq,
+                last_client_seq,
                 channel_challenge,
                 pending_retry,
+                steam_id_64,
+                needs_redirect,
+                redirect_target,
             );
 
             let is_new = sessions.insert(session);
@@ -523,14 +572,16 @@ impl Proxy {
 
     async fn handle_stateless_query(
         listener: &Arc<UdpSocket>,
-        config: &Arc<ArcSwap<Config>>,
+        state: &Arc<ProxyState>,
         query_socket: &Arc<UdpSocket>,
         data: &[u8],
         querier: SocketAddr,
     ) {
-        let cfg = config.load();
-        let default_server = cfg.default_server();
-        let backend_addr = default_server.socket_addr();
+        let Some(default) = state.default_server() else {
+            debug!("No default server available for stateless query from {}", querier);
+            return;
+        };
+        let backend_addr = default.address;
 
         if let Err(e) = query_socket.send_to(data, backend_addr).await {
             debug!("Failed to forward query to backend: {}", e);

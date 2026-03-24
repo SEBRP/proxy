@@ -8,10 +8,11 @@ use tracing::Level;
 
 use crate::config::Config;
 use crate::protocol::build_channel_disconnect;
+use crate::proxy_state::ProxyState;
 use crate::session::{SessionSnapshot, SessionStore};
 use crate::steam_auth::{SteamAuthHandle, SteamAuthStatus};
 use crate::transfer::TransferEngine;
-use crate::{ServerHealthMap, ServerStatus};
+use crate::ServerStatus;
 use multi_server_common::log_buffer::{LogBuffer, LogEntry};
 
 const MAX_LOG_LINES: usize = 1000;
@@ -98,7 +99,7 @@ pub struct App {
     pub sessions: SessionStore,
     pub log_buffer: LogBuffer,
     pub transfer_engine: Option<TransferEngine>,
-    pub health_map: ServerHealthMap,
+    pub state: Arc<ProxyState>,
     pub steam_auth: Option<SteamAuthHandle>,
     pub listener: Option<Arc<UdpSocket>>,
     pub focused: Panel,
@@ -120,14 +121,14 @@ impl App {
         config: Arc<ArcSwap<Config>>,
         sessions: SessionStore,
         log_buffer: LogBuffer,
-        health_map: ServerHealthMap,
+        state: Arc<ProxyState>,
     ) -> Self {
         Self {
             config,
             sessions,
             log_buffer,
             transfer_engine: None,
-            health_map,
+            state,
             steam_auth: None,
             listener: None,
             focused: Panel::Servers,
@@ -165,29 +166,25 @@ impl App {
             self.steam_auth_status = sa.status();
         }
 
-        let cfg = self.config.load();
         let counts = self.sessions.server_counts();
-        self.servers = cfg
-            .servers
-            .iter()
-            .map(|sc| {
+        let default_id = self.state.default_server_id();
+        self.servers = self
+            .state
+            .all_servers()
+            .into_iter()
+            .map(|s| {
                 let player_count = counts
                     .iter()
-                    .find(|(name, _)| name == &sc.name)
+                    .find(|(name, _)| name == &s.server_id)
                     .map(|(_, c)| *c)
                     .unwrap_or(0);
-                let status = self
-                    .health_map
-                    .get(&sc.name)
-                    .map(|v| *v)
-                    .unwrap_or(ServerStatus::Unknown);
                 ServerRow {
-                    name: sc.name.clone(),
-                    address: sc.address.clone(),
+                    name: s.server_id.clone(),
+                    address: s.address.to_string(),
                     players: player_count,
-                    max_players: sc.max_players,
-                    is_default: sc.default,
-                    status,
+                    max_players: s.max_players as u32,
+                    is_default: s.server_id == **default_id,
+                    status: s.status(),
                 }
             })
             .collect();
@@ -253,29 +250,24 @@ impl App {
 
     pub fn open_transfer_popup(&mut self) {
         if let Some(player) = self.selected_player().cloned() {
-            let cfg = self.config.load();
             let counts = self.sessions.server_counts();
-            let targets: Vec<TransferTarget> = cfg
-                .servers
-                .iter()
-                .filter(|s| s.name != player.backend_name)
+            let targets: Vec<TransferTarget> = self
+                .state
+                .all_servers()
+                .into_iter()
+                .filter(|s| s.server_id != player.backend_name)
                 .map(|s| {
                     let player_count = counts
                         .iter()
-                        .find(|(name, _)| name == &s.name)
+                        .find(|(name, _)| name == &s.server_id)
                         .map(|(_, c)| *c)
                         .unwrap_or(0);
-                    let status = self
-                        .health_map
-                        .get(&s.name)
-                        .map(|v| *v)
-                        .unwrap_or(ServerStatus::Unknown);
                     TransferTarget {
-                        name: s.name.clone(),
-                        address: s.address.clone(),
+                        name: s.server_id.clone(),
+                        address: s.address.to_string(),
                         players: player_count,
-                        max_players: s.max_players,
-                        status,
+                        max_players: s.max_players as u32,
+                        status: s.status(),
                     }
                 })
                 .collect();
@@ -435,20 +427,13 @@ impl App {
         tracing::info!("Kicked client {} (operator)", addr);
     }
 
-    /// Set the selected server as the default (in-memory via ArcSwap).
+    /// Set the selected server as the default.
     pub fn set_default_server(&mut self) {
         if self.servers.is_empty() {
             return;
         }
         let selected_name = self.servers[self.server_cursor].name.clone();
-
-        let old = self.config.load();
-        let mut new_cfg: Config = (**old).clone();
-        for s in &mut new_cfg.servers {
-            s.default = s.name == selected_name;
-        }
-        self.config.store(Arc::new(new_cfg));
-
+        self.state.set_default_server_id(&selected_name);
         tracing::info!("Default server changed to '{}'", selected_name);
     }
 

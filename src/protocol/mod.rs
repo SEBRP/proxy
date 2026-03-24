@@ -5,9 +5,10 @@ mod types;
 
 // Re-export public API explicitly so the module surface is clear.
 pub use packet::{
-    classify, describe_packet, extract_connect_payload, hex_prefix, inject_connect_password,
-    oob_type, parse_challenge_response, read_ack, read_seq, rejection_reason,
-    replace_connect_password, rewrite_info_port, sniff_disconnect, write_ack, write_seq,
+    classify, describe_packet, extract_connect_payload, extract_steam_id_64,
+    extract_steam_id_64_from_packet, hex_prefix, inject_connect_password, oob_type,
+    parse_challenge_response, read_ack, read_seq, rejection_reason, replace_connect_password,
+    rewrite_info_port, sniff_disconnect, write_ack, write_seq,
 };
 pub use packet_builder::{
     build_a2s_info_response, build_channel_disconnect, build_oob_reject_with_challenge,
