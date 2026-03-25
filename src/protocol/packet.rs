@@ -318,9 +318,10 @@ pub fn extract_steam_id_64(payload: &[u8]) -> Option<u64> {
         name, game_version, CONNECT_STRINGS_OFFSET + after_ver,
     );
 
-    // auth_ticket_len (u32 LE)
+    // auth_ticket_len (u16 LE) — Source engine writes this as a short
+    // in CBaseClient::SendConnectPacket.
     let ticket_start = CONNECT_STRINGS_OFFSET + after_ver;
-    if ticket_start + 4 > payload.len() {
+    if ticket_start + 2 > payload.len() {
         debug!(
             "SteamID extraction failed: no room for auth_ticket_len at offset {} (payload {} bytes)",
             ticket_start,
@@ -329,8 +330,8 @@ pub fn extract_steam_id_64(payload: &[u8]) -> Option<u64> {
         return None;
     }
     let ticket_len =
-        u32::from_le_bytes(payload[ticket_start..ticket_start + 4].try_into().ok()?) as usize;
-    let ticket_data_start = ticket_start + 4;
+        u16::from_le_bytes(payload[ticket_start..ticket_start + 2].try_into().ok()?) as usize;
+    let ticket_data_start = ticket_start + 2;
     if ticket_data_start + ticket_len > payload.len() || ticket_len < 12 {
         debug!(
             "SteamID extraction failed: auth ticket invalid (ticket_len={}, available={}, need >= 12)",
