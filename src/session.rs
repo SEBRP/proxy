@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use dashmap::DashMap;
 use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::routing::RoutingState;
@@ -35,6 +36,9 @@ pub struct ChannelState {
     pub needs_redirect: Arc<AtomicBool>,
     /// Target server name for redirect (set together with needs_redirect).
     pub redirect_target: Arc<std::sync::Mutex<Option<String>>>,
+    /// True once the client connect has been reported to the daemon and
+    /// permanent SteamID routing has been stored.  Ensures we only report once.
+    pub connect_reported: Arc<AtomicBool>,
 }
 
 impl ChannelState {
@@ -47,6 +51,7 @@ impl ChannelState {
             steam_id_64: Arc::new(AtomicU64::new(0)),
             needs_redirect: Arc::new(AtomicBool::new(false)),
             redirect_target: Arc::new(std::sync::Mutex::new(None)),
+            connect_reported: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -128,6 +133,10 @@ pub struct SessionStore {
     /// Optional routing state — if set, `remove()` automatically cleans up
     /// the permanent SteamID mapping for the removed session.
     routing: Option<RoutingState>,
+    /// Optional sender for disconnect reports.  When set, `remove()` and
+    /// `expire_inactive()` send the SteamID64 of every removed session so
+    /// the daemon client can report disconnects.
+    disconnect_tx: Option<Arc<mpsc::UnboundedSender<u64>>>,
 }
 
 impl SessionStore {
@@ -137,12 +146,19 @@ impl SessionStore {
             total_created: Arc::new(AtomicU64::new(0)),
             transfer_intents: Arc::new(DashMap::new()),
             routing: None,
+            disconnect_tx: None,
         }
     }
 
     /// Attach routing state so `remove()` can clean up SteamID mappings.
     pub fn set_routing(&mut self, routing: RoutingState) {
         self.routing = Some(routing);
+    }
+
+    /// Attach a disconnect report sender.  When a session is removed,
+    /// its SteamID64 (if non-zero) is sent through this channel.
+    pub fn set_disconnect_tx(&mut self, tx: mpsc::UnboundedSender<u64>) {
+        self.disconnect_tx = Some(Arc::new(tx));
     }
 
     pub fn insert(&self, session: Session) -> bool {
@@ -310,6 +326,8 @@ impl SessionStore {
             if let Some(ref routing) = self.routing {
                 routing.remove_steam_id(client_addr);
             }
+            // Report disconnect to daemon.
+            self.report_disconnect(&s);
             s
         })
     }
@@ -382,6 +400,7 @@ impl SessionStore {
             if let Some((_, session)) = self.inner.remove(&addr) {
                 metrics::histogram!("session_duration_seconds")
                     .record(now.duration_since(session.connected_at).as_secs_f64());
+                self.report_disconnect(&session);
                 expired.push((addr, session));
             }
         }
@@ -450,6 +469,16 @@ impl SessionStore {
         metrics::gauge!("sessions_active").set(self.inner.len() as f64);
         for (server, count) in self.count_by_server() {
             metrics::gauge!("sessions_active_per_server", "server" => server).set(count as f64);
+        }
+    }
+
+    /// Send a disconnect report for a removed session (if the SteamID is known).
+    fn report_disconnect(&self, session: &Session) {
+        if let Some(ref tx) = self.disconnect_tx {
+            let steam_id = session.channel.steam_id_64.load(Ordering::Acquire);
+            if steam_id != 0 {
+                let _ = tx.send(steam_id);
+            }
         }
     }
 }

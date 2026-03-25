@@ -276,7 +276,11 @@ impl Proxy {
                                 }
                             }
                         } else {
-                            debug!("Failed to extract SteamID64 from {} — routing to default", src_addr);
+                            warn!(
+                                "Failed to extract SteamID64 from {} ({} byte packet) — routing to default",
+                                src_addr,
+                                data.len(),
+                            );
                             metrics::counter!("steamid_extractions_total", "result" => "fail")
                                 .increment(1);
                         }

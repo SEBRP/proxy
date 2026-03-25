@@ -12,7 +12,7 @@ use crate::proxy_state::ProxyState;
 use crate::session::{SessionSnapshot, SessionStore};
 use crate::steam_auth::{SteamAuthHandle, SteamAuthStatus};
 use crate::transfer::TransferEngine;
-use crate::ServerStatus;
+
 use multi_server_common::log_buffer::{LogBuffer, LogEntry};
 
 const MAX_LOG_LINES: usize = 1000;
@@ -49,7 +49,6 @@ pub struct ServerRow {
     pub players: usize,
     pub max_players: u32,
     pub is_default: bool,
-    pub status: ServerStatus,
 }
 
 #[derive(Debug, Clone)]
@@ -58,13 +57,12 @@ pub struct TransferTarget {
     pub address: String,
     pub players: usize,
     pub max_players: u32,
-    pub status: ServerStatus,
 }
 
 impl TransferTarget {
-    /// A target is selectable when the server is online and has room.
+    /// A target is selectable when the server has room.
     pub fn is_available(&self) -> bool {
-        self.status == ServerStatus::Online && self.players < self.max_players as usize
+        self.players < self.max_players as usize
     }
 }
 
@@ -184,7 +182,6 @@ impl App {
                     players: player_count,
                     max_players: s.max_players as u32,
                     is_default: s.server_id == **default_id,
-                    status: s.status(),
                 }
             })
             .collect();
@@ -267,7 +264,6 @@ impl App {
                         address: s.address.to_string(),
                         players: player_count,
                         max_players: s.max_players as u32,
-                        status: s.status(),
                     }
                 })
                 .collect();

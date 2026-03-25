@@ -12,7 +12,6 @@ use tracing::Level;
 use multi_server_common::tui as shared_tui;
 
 use super::app::{App, Panel};
-use crate::ServerStatus;
 use crate::steam_auth::SteamAuthStatus;
 
 const TICK_RATE_MS: u64 = 250;
@@ -199,7 +198,6 @@ fn draw_servers(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
         Cell::from("Name"),
         Cell::from("Address"),
         Cell::from("Players"),
-        Cell::from("Status"),
         Cell::from("Default"),
     ])
     .style(Style::default().fg(Color::Cyan).bold());
@@ -209,17 +207,10 @@ fn draw_servers(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
         .iter()
         .map(|s| {
             let default_marker = if s.is_default { "★" } else { "" };
-            let (status_text, status_color) = match s.status {
-                ServerStatus::Online => ("online", Color::Green),
-                ServerStatus::Reconnecting => ("reconnecting", Color::Yellow),
-                ServerStatus::Offline => ("offline", Color::Red),
-                ServerStatus::Unknown => ("...", Color::DarkGray),
-            };
             Row::new(vec![
                 Cell::from(s.name.clone()),
                 Cell::from(s.address.clone()),
                 Cell::from(format!("{}/{}", s.players, s.max_players)),
-                Cell::from(Span::styled(status_text, Style::default().fg(status_color))),
                 Cell::from(default_marker),
             ])
         })
@@ -228,11 +219,10 @@ fn draw_servers(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
     let table = Table::new(
         rows,
         [
+            Constraint::Percentage(25),
+            Constraint::Percentage(35),
             Constraint::Percentage(20),
-            Constraint::Percentage(30),
             Constraint::Percentage(20),
-            Constraint::Percentage(15),
-            Constraint::Percentage(15),
         ],
     )
     .header(header)
@@ -407,18 +397,10 @@ fn draw_transfer_select(f: &mut ratatui::Frame, area: Rect, popup: &super::app::
         let is_selected = i == popup.cursor;
         let available = target.is_available();
 
-        let (status_text, status_color) = match target.status {
-            ServerStatus::Online => ("●", Color::Green),
-            ServerStatus::Reconnecting => ("●", Color::Yellow),
-            ServerStatus::Offline => ("●", Color::Red),
-            ServerStatus::Unknown => ("○", Color::DarkGray),
-        };
-
         let players_str = format!("{}/{}", target.players, target.max_players);
-        let full = target.players >= target.max_players as usize;
 
         let (name_style, detail_style, cursor_sym) = if !available {
-            // Greyed out for unavailable targets
+            // Greyed out for full servers
             (
                 Style::default().fg(Color::DarkGray),
                 Style::default().fg(Color::DarkGray),
@@ -439,15 +421,7 @@ fn draw_transfer_select(f: &mut ratatui::Frame, area: Rect, popup: &super::app::
         };
 
         let unavail_tag = if !available {
-            if full && target.status == ServerStatus::Online {
-                Span::styled(" FULL", Style::default().fg(Color::Yellow))
-            } else if target.status == ServerStatus::Offline {
-                Span::styled(" DOWN", Style::default().fg(Color::Red))
-            } else if target.status == ServerStatus::Reconnecting {
-                Span::styled(" RECONNECTING", Style::default().fg(Color::Yellow))
-            } else {
-                Span::raw("")
-            }
+            Span::styled(" FULL", Style::default().fg(Color::Yellow))
         } else {
             Span::raw("")
         };
@@ -463,8 +437,7 @@ fn draw_transfer_select(f: &mut ratatui::Frame, area: Rect, popup: &super::app::
         let last = lines.last_mut().unwrap();
         *last = Line::from(vec![
             Span::styled(cursor_sym, name_style),
-            Span::styled(status_text, Style::default().fg(status_color)),
-            Span::styled(" ", Style::default()),
+            Span::styled("● ", Style::default().fg(Color::Green)),
             Span::styled(&target.name, name_style),
             Span::styled(format!("  {}", players_str), detail_style),
             unavail_tag,
