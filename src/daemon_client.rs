@@ -76,7 +76,13 @@ struct DaemonClientInner {
     state: Arc<ProxyState>,
     status: AtomicU8,
     stop: AtomicBool,
-    report_tx: tokio::sync::mpsc::UnboundedSender<ClientConnectReport>,
+    report_tx: tokio::sync::mpsc::UnboundedSender<ClientReport>,
+}
+
+#[derive(Debug)]
+enum ClientReport {
+    Connect(ClientConnectReport),
+    Disconnect(ClientDisconnectReport),
 }
 
 #[derive(Debug)]
@@ -85,6 +91,11 @@ struct ClientConnectReport {
     client_ip: String,
     client_port: u32,
     backend_server_id: String,
+}
+
+#[derive(Debug)]
+struct ClientDisconnectReport {
+    steam_id_64: String,
 }
 
 impl DaemonClientHandle {
@@ -110,12 +121,19 @@ impl DaemonClientHandle {
         client_port: u32,
         backend_server_id: &str,
     ) {
-        let _ = self.inner.report_tx.send(ClientConnectReport {
+        let _ = self.inner.report_tx.send(ClientReport::Connect(ClientConnectReport {
             steam_id_64: steam_id_64.to_string(),
             client_ip: client_ip.to_string(),
             client_port,
             backend_server_id: backend_server_id.to_string(),
-        });
+        }));
+    }
+
+    /// Queue a client disconnect report for the daemon.
+    pub fn report_client_disconnect(&self, steam_id_64: &str) {
+        let _ = self.inner.report_tx.send(ClientReport::Disconnect(ClientDisconnectReport {
+            steam_id_64: steam_id_64.to_string(),
+        }));
     }
 
     pub fn request_stop(&self) {
@@ -133,10 +151,25 @@ impl DaemonClientHandle {
 pub fn spawn_daemon_client(
     config: Arc<ArcSwap<Config>>,
     state: Arc<ProxyState>,
-    sessions: SessionStore,
+    mut sessions: SessionStore,
     listener: Arc<UdpSocket>,
 ) -> DaemonClientHandle {
     let (report_tx, report_rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // Wire session removal → disconnect reports.
+    // When SessionStore.remove() is called, it sends the SteamID64 through
+    // `disconnect_tx`.  A bridge task converts those into ClientReport::Disconnect
+    // messages on the main report channel.
+    let (disconnect_tx, mut disconnect_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+    sessions.set_disconnect_tx(disconnect_tx);
+    let report_tx_clone = report_tx.clone();
+    tokio::spawn(async move {
+        while let Some(steam_id) = disconnect_rx.recv().await {
+            let _ = report_tx_clone.send(ClientReport::Disconnect(ClientDisconnectReport {
+                steam_id_64: steam_id.to_string(),
+            }));
+        }
+    });
 
     let handle = DaemonClientHandle {
         inner: Arc::new(DaemonClientInner {
@@ -168,7 +201,7 @@ async fn daemon_client_loop(
     config: Arc<ArcSwap<Config>>,
     sessions: SessionStore,
     listener: Arc<UdpSocket>,
-    mut report_rx: tokio::sync::mpsc::UnboundedReceiver<ClientConnectReport>,
+    mut report_rx: tokio::sync::mpsc::UnboundedReceiver<ClientReport>,
 ) {
     loop {
         if handle.is_stop_requested() {
@@ -223,7 +256,7 @@ async fn connect_and_run(
     daemon_cfg: &DaemonConfig,
     sessions: &SessionStore,
     listener: &Arc<UdpSocket>,
-    report_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ClientConnectReport>,
+    report_rx: &mut tokio::sync::mpsc::UnboundedReceiver<ClientReport>,
 ) -> anyhow::Result<()> {
     let channel = build_channel(daemon_cfg).await?;
     let mut client = proto::proxy_service_client::ProxyServiceClient::new(channel);
@@ -290,18 +323,31 @@ async fn connect_and_run(
                 }
             }
             report = report_rx.recv() => {
-                if let Some(report) = report {
-                    if let Err(e) = report_client.report_client_connect(
-                        proto::ReportClientConnectRequest {
-                            session_id: report_session_id.clone(),
-                            steam_id_64: report.steam_id_64,
-                            client_ip: report.client_ip,
-                            client_port: report.client_port,
-                            backend_server_id: report.backend_server_id,
+                match report {
+                    Some(ClientReport::Connect(r)) => {
+                        if let Err(e) = report_client.report_client_connect(
+                            proto::ReportClientConnectRequest {
+                                session_id: report_session_id.clone(),
+                                steam_id_64: r.steam_id_64,
+                                client_ip: r.client_ip,
+                                client_port: r.client_port,
+                                backend_server_id: r.backend_server_id,
+                            }
+                        ).await {
+                            debug!("Daemon client: report_client_connect failed: {}", e);
                         }
-                    ).await {
-                        debug!("Daemon client: report_client_connect failed: {}", e);
                     }
+                    Some(ClientReport::Disconnect(r)) => {
+                        if let Err(e) = report_client.report_client_disconnect(
+                            proto::ReportClientDisconnectRequest {
+                                session_id: report_session_id.clone(),
+                                steam_id_64: r.steam_id_64,
+                            }
+                        ).await {
+                            debug!("Daemon client: report_client_disconnect failed: {}", e);
+                        }
+                    }
+                    None => {}
                 }
             }
         }
@@ -359,34 +405,29 @@ async fn handle_event(
     match inner {
         proto::proxy_event::Event::ServerStatus(update) => {
             debug!(
-                "Daemon event: ServerStatusUpdate {} online={} players={}/{}",
-                update.server_id, update.online, update.player_count, update.max_players
+                "Daemon event: ServerStatusUpdate {} players={}/{}",
+                update.server_id, update.player_count, update.max_players
             );
-
-            // Detect server going offline to disconnect its clients.
-            let was_online = state
-                .get_server(&update.server_id)
-                .map(|s| s.online)
-                .unwrap_or(false);
 
             state.update_server_status(
                 &update.server_id,
-                update.online,
                 update.player_count,
                 update.bot_count,
                 update.max_players,
             );
+        }
 
-            if was_online && !update.online {
-                if let Some(server) = state.get_server(&update.server_id) {
-                    disconnect_backend_clients(
-                        sessions,
-                        listener,
-                        server.address,
-                        &update.server_id,
-                    )
-                    .await;
-                }
+        proto::proxy_event::Event::ServerRemoved(update) => {
+            info!("Daemon event: ServerRemovedUpdate {}", update.server_id);
+
+            if let Some(removed) = state.remove_server(&update.server_id) {
+                disconnect_backend_clients(
+                    sessions,
+                    listener,
+                    removed.address,
+                    &update.server_id,
+                )
+                .await;
             }
         }
 
@@ -527,7 +568,6 @@ fn parse_backend_server(server: &proto::BackendServer) -> Option<BackendServerIn
         max_players: server.max_players,
         player_count: server.player_count,
         bot_count: server.bot_count,
-        online: server.online,
         password: if server.password.is_empty() {
             None
         } else {
@@ -543,6 +583,7 @@ fn event_type_label(event: &proto::ProxyEvent) -> &'static str {
         Some(proto::proxy_event::Event::RoutingRules(_)) => "routing_rules",
         Some(proto::proxy_event::Event::FullConfig(_)) => "full_config",
         Some(proto::proxy_event::Event::TransferCmd(_)) => "transfer_cmd",
+        Some(proto::proxy_event::Event::ServerRemoved(_)) => "server_removed",
         None => "unknown",
     }
 }

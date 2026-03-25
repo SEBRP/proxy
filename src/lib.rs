@@ -22,4 +22,4 @@ pub mod proto {
     tonic::include_proto!("proxy");
 }
 
-pub use proxy_state::{ProxyState, ServerStatus};
+pub use proxy_state::ProxyState;

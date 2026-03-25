@@ -116,8 +116,8 @@ impl Default for RoutingState {
 /// 1. **TransferIntent** — active transfer in progress (consumed on use).
 /// 2. **Triage rule** — IP in triage map → SteamID → matching routing rule.
 /// 3. **Permanent SteamID rule** — known SteamID → matching routing rule.
-/// 4. **Default server** (if online).
-/// 5. **First online server** with free slots (fallback).
+/// 4. **Default server** (if it has capacity).
+/// 5. **First known server** with free slots (fallback).
 /// 6. **Reject** — nothing available.
 pub fn resolve_backend(
     client_addr: &SocketAddr,
@@ -131,10 +131,8 @@ pub fn resolve_backend(
         sessions.take_transfer_intent(client_addr.ip(), transfer_intent_ttl)
     {
         if let Some(server) = state.get_server(&target_name) {
-            if server.online {
-                metrics::counter!("routing_decisions_total", "method" => "transfer_intent").increment(1);
-                return ResolveResult::Server(server);
-            }
+            metrics::counter!("routing_decisions_total", "method" => "transfer_intent").increment(1);
+            return ResolveResult::Server(server);
         }
     }
 
@@ -154,16 +152,16 @@ pub fn resolve_backend(
         }
     }
 
-    // 4. Default server (if online and has capacity)
+    // 4. Default server (if it has capacity)
     if let Some(default) = state.default_server() {
-        if default.online && default.free_slots() > 0 {
+        if default.free_slots() > 0 {
             metrics::counter!("routing_decisions_total", "method" => "default").increment(1);
             return ResolveResult::Server(default);
         }
     }
 
-    // 5. First online server with free slots
-    if let Some(server) = state.first_online_server_with_slots() {
+    // 5. First server with free slots (fallback)
+    if let Some(server) = state.first_server_with_slots() {
         metrics::counter!("routing_decisions_total", "method" => "fallback").increment(1);
         return ResolveResult::Server(server);
     }
@@ -191,12 +189,7 @@ fn find_rule_target(steam_id: u64, state: &ProxyState) -> Option<BackendServerIn
     }
 
     let rule = best?;
-    let server = state.get_server(&rule.target_server_id)?;
-    if server.online {
-        Some(server)
-    } else {
-        None
-    }
+    state.get_server(&rule.target_server_id)
 }
 
 /// Determine if a client's current backend mismatches the routing rule target.

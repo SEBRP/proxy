@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use tokio::net::UdpSocket;
 use tracing::{debug, info, warn};
 
@@ -45,13 +45,6 @@ impl TransferEngine {
             .state
             .get_server(target_server_name)
             .context("Target server not found")?;
-
-        if !target_server.online {
-            bail!(
-                "Target server '{}' is offline — aborting transfer",
-                target_server_name
-            );
-        }
 
         let new_backend_name = target_server.server_id.clone();
 

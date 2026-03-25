@@ -15,6 +15,9 @@ service ProxyService {
 
   // Report a successfully connected player to the daemon.
   rpc ReportClientConnect(ReportClientConnectRequest) returns (google.protobuf.Empty);
+
+  // Report a player disconnection to the daemon.
+  rpc ReportClientDisconnect(ReportClientDisconnectRequest) returns (google.protobuf.Empty);
 }
 
 // ─── Register ─────────────────────────────────────────────
@@ -43,7 +46,10 @@ message BackendServer {
   int32  max_players  = 3;
   int32  player_count = 4;
   int32  bot_count    = 5;
-  bool   online       = 6;
+  // Field 6 removed (was 'online' — the daemon only tracks connected servers,
+  // so every server in the config is implicitly online.  Offline is signaled
+  // by a ServerRemovedUpdate event.)
+  reserved 6;
   string password     = 7;
 }
 
@@ -67,16 +73,24 @@ message ProxyEvent {
     RoutingRulesUpdate  routing_rules  = 3;
     FullConfigUpdate    full_config    = 4;
     TransferCommand     transfer_cmd   = 5;
+    ServerRemovedUpdate server_removed = 6;
   }
 }
 
-// Player/slot counts changed (online status may also change).
+// Player/slot counts changed.
 message ServerStatusUpdate {
   string server_id    = 1;
-  bool   online       = 2;
+  // Field 2 removed (was 'online' — see BackendServer comment).
+  reserved 2;
   int32  player_count = 3;
   int32  bot_count    = 4;
   int32  max_players  = 5;
+}
+
+// A server has disconnected / been reaped.  The proxy should treat it as
+// offline and disconnect any clients routed to it.
+message ServerRemovedUpdate {
+  string server_id = 1;
 }
 
 // Full server record changed (e.g. password rotated, address changed).
@@ -108,4 +122,11 @@ message ReportClientConnectRequest {
   string client_ip         = 3;
   uint32 client_port       = 4;
   string backend_server_id = 5;
+}
+
+// ─── Report disconnect ────────────────────────────────────
+
+message ReportClientDisconnectRequest {
+  string session_id  = 1;
+  string steam_id_64 = 2;
 }

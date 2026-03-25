@@ -101,7 +101,6 @@ pub fn spawn_backend_relay(
                                                     "Redirect triggered for {} -> {} (challenge captured)",
                                                     client_addr, target_name
                                                 );
-                                                // Store transfer intent and send retry.
                                                 sessions.set_transfer_intent(
                                                     client_addr.ip(),
                                                     target_name.clone(),
@@ -119,32 +118,43 @@ pub fn spawn_backend_relay(
                                                 metrics::counter!("triage_redirects_total", "target" => target_name)
                                                     .increment(1);
                                             }
-                                        } else {
-                                            // No redirect needed -- successful connect.
-                                            // Record connect-to-play latency.
-                                            let c2p = sessions
-                                                .get_session(&client_addr)
-                                                .map(|s| s.connected_at.elapsed().as_secs_f64());
-                                            if let Some(secs) = c2p {
-                                                metrics::histogram!("connect_to_play_seconds").record(secs);
-                                            }
-                                            // Store permanent SteamID and clean up triage.
-                                            let sid = channel.steam_id_64.load(Ordering::Acquire);
-                                            if sid != 0 {
-                                                routing.insert_steam_id(client_addr, sid);
-                                                routing.remove_triage(&client_addr.ip());
-
-                                                // Report client connect to the daemon for IP forwarding.
-                                                if let Some(ref dc) = daemon_client {
-                                                    dc.report_client_connect(
-                                                        &sid.to_string(),
-                                                        &client_addr.ip().to_string(),
-                                                        client_addr.port() as u32,
-                                                        &backend_name,
-                                                    );
-                                                }
-                                            }
                                         }
+                                    }
+                                }
+                            }
+
+                            // Report client connect to the daemon once we see
+                            // the first channel packet and have a SteamID.
+                            // Decoupled from challenge capture — the challenge
+                            // flag may not be present on early packets.
+                            if !channel.connect_reported.load(Ordering::Acquire) {
+                                let sid = channel.steam_id_64.load(Ordering::Acquire);
+                                if sid != 0 && channel.connect_reported.compare_exchange(
+                                    false, true,
+                                    Ordering::Release,
+                                    Ordering::Relaxed,
+                                ).is_ok() {
+                                    let c2p = sessions
+                                        .get_session(&client_addr)
+                                        .map(|s| s.connected_at.elapsed().as_secs_f64());
+                                    if let Some(secs) = c2p {
+                                        metrics::histogram!("connect_to_play_seconds").record(secs);
+                                    }
+
+                                    tracing::info!(
+                                        "Client {} connected: SteamID {} → {} (reporting to daemon)",
+                                        client_addr, sid, backend_name,
+                                    );
+                                    routing.insert_steam_id(client_addr, sid);
+                                    routing.remove_triage(&client_addr.ip());
+
+                                    if let Some(ref dc) = daemon_client {
+                                        dc.report_client_connect(
+                                            &sid.to_string(),
+                                            &client_addr.ip().to_string(),
+                                            client_addr.port() as u32,
+                                            &backend_name,
+                                        );
                                     }
                                 }
                             }

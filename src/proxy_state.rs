@@ -8,26 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ServerStatus {
-    Unknown,
-    Online,
-    Reconnecting,
-    Offline,
-}
-
-impl std::fmt::Display for ServerStatus {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ServerStatus::Unknown => write!(f, "unknown"),
-            ServerStatus::Online => write!(f, "online"),
-            ServerStatus::Reconnecting => write!(f, "reconnecting"),
-            ServerStatus::Offline => write!(f, "offline"),
-        }
-    }
-}
-
 /// Information about a backend game server.
+/// All servers in `ProxyState` are implicitly online — when a server goes
+/// offline the daemon sends `ServerRemovedUpdate` and the proxy removes it.
 #[derive(Debug, Clone)]
 pub struct BackendServerInfo {
     pub server_id: String,
@@ -35,21 +18,12 @@ pub struct BackendServerInfo {
     pub max_players: i32,
     pub player_count: i32,
     pub bot_count: i32,
-    pub online: bool,
     pub password: Option<String>,
 }
 
 impl BackendServerInfo {
     pub fn free_slots(&self) -> i32 {
         self.max_players - self.player_count - self.bot_count
-    }
-
-    pub fn status(&self) -> ServerStatus {
-        if self.online {
-            ServerStatus::Online
-        } else {
-            ServerStatus::Offline
-        }
     }
 }
 
@@ -129,19 +103,16 @@ impl ProxyState {
         self.servers.iter().map(|r| r.clone()).collect()
     }
 
-    /// First online server (arbitrary order).
-    pub fn first_online_server(&self) -> Option<BackendServerInfo> {
-        self.servers
-            .iter()
-            .find(|r| r.online)
-            .map(|r| r.clone())
+    /// First known server (arbitrary order).
+    pub fn first_server(&self) -> Option<BackendServerInfo> {
+        self.servers.iter().next().map(|r| r.clone())
     }
 
-    /// First online server with at least one free slot.
-    pub fn first_online_server_with_slots(&self) -> Option<BackendServerInfo> {
+    /// First known server with at least one free slot.
+    pub fn first_server_with_slots(&self) -> Option<BackendServerInfo> {
         self.servers
             .iter()
-            .find(|r| r.online && r.free_slots() > 0)
+            .find(|r| r.free_slots() > 0)
             .map(|r| r.clone())
     }
 
@@ -160,23 +131,22 @@ impl ProxyState {
         self.touch_update();
     }
 
-    pub fn set_server_online(&self, server_id: &str, online: bool) {
-        if let Some(mut entry) = self.servers.get_mut(server_id) {
-            entry.online = online;
+    pub fn remove_server(&self, server_id: &str) -> Option<BackendServerInfo> {
+        let removed = self.servers.remove(server_id).map(|(_, v)| v);
+        if removed.is_some() {
+            self.touch_update();
         }
-        self.touch_update();
+        removed
     }
 
     pub fn update_server_status(
         &self,
         server_id: &str,
-        online: bool,
         player_count: i32,
         bot_count: i32,
         max_players: i32,
     ) {
         if let Some(mut entry) = self.servers.get_mut(server_id) {
-            entry.online = online;
             entry.player_count = player_count;
             entry.bot_count = bot_count;
             entry.max_players = max_players;
