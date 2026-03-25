@@ -30,7 +30,6 @@ fn make_proxy_state(backends: &[(&str, SocketAddr, bool)]) -> Arc<ProxyState> {
             max_players: 64,
             player_count: 0,
             bot_count: 0,
-            online: true,
             password: None,
         });
         if is_default {
@@ -52,7 +51,6 @@ fn make_proxy_state_with_passwords(
             max_players: 64,
             player_count: 0,
             bot_count: 0,
-            online: true,
             password: password.map(|s| s.to_string()),
         });
         if is_default {
