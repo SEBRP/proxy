@@ -342,28 +342,16 @@ pub fn extract_steam_id_64(payload: &[u8]) -> Option<u64> {
     }
     let ticket = &payload[ticket_data_start..ticket_data_start + ticket_len];
 
-    // GC token: length(u32 LE) + token data.
-    // The SteamID64 is at offset 4 within the GC token (after a 4-byte header).
-    let gc_token_len = u32::from_le_bytes(ticket[..4].try_into().ok()?) as usize;
-    if gc_token_len < 12 || 4 + gc_token_len > ticket.len() {
+    // The auth ticket in C2S_CONNECT starts directly with the SteamID64
+    // at offset 0 (u64 LE), followed by session data.
+    if ticket.len() < 8 {
         debug!(
-            "SteamID extraction failed: GC token invalid (gc_token_len={}, ticket_len={})",
-            gc_token_len,
+            "SteamID extraction failed: ticket too short ({} bytes, need >= 8)",
             ticket.len()
         );
         return None;
     }
-    let gc_token = &ticket[4..4 + gc_token_len];
-
-    // GC token layout: header(4 bytes) + steam_id_64(u64 LE) + ...
-    if gc_token.len() < 12 {
-        debug!(
-            "SteamID extraction failed: GC token too short ({} bytes, need 12)",
-            gc_token.len()
-        );
-        return None;
-    }
-    let steam_id = u64::from_le_bytes(gc_token[4..12].try_into().ok()?);
+    let steam_id = u64::from_le_bytes(ticket[..8].try_into().ok()?);
 
     // Sanity: valid Steam IDs for individual accounts start with 0x0110000100000000.
     // Universe(8) = 1, Type(4) = 1, Instance(20) = 1, AccountID(32).
