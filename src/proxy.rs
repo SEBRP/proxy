@@ -21,7 +21,7 @@ use crate::protocol::{
 use crate::proxy_state::ProxyState;
 use crate::rate_limiter::{CLEANUP_INTERVAL, ENTRY_TTL, RateLimiter};
 use crate::relay::spawn_backend_relay;
-use crate::routing::{self, ResolveResult, RoutingState};
+use crate::routing::{self, ResolveResult, RouteReason, RoutingState};
 use crate::session::{ChannelState, Session, SessionStore};
 use crate::steam_auth::SteamAuthHandle;
 
@@ -203,7 +203,7 @@ impl Proxy {
             if sessions.contains(&src_addr) {
                 if sessions.is_pending_retry(&src_addr) {
                     if sniff_disconnect(data) {
-                        info!("Client {} disconnected during transfer", src_addr,);
+                        info!("Client {} disconnected after transfer (expected — reconnecting to new server)", src_addr);
                         if let Some(backend_socket) = sessions.get_backend_socket(&src_addr) {
                             if let Some(backend_addr) = sessions.get_backend_addr(&src_addr) {
                                 let _ = backend_socket.send_to(data, backend_addr).await;
@@ -475,9 +475,9 @@ impl Proxy {
                 &src_addr, &sessions, &state, &routing, intent_ttl,
             );
 
-            let target = match resolve {
-                ResolveResult::Server(s) => Some(s),
-                ResolveResult::Reject => None,
+            let (target, route_reason) = match resolve {
+                ResolveResult::Server(s, reason) => (Some(s), Some(reason)),
+                ResolveResult::Reject => (None, None),
             };
 
             let Some(target) = target else {
@@ -543,10 +543,20 @@ impl Proxy {
 
             let is_new = sessions.insert(session);
             if is_new {
-                info!(
-                    "[w{}] New client {} → backend {} ({}) via :{}",
-                    id, src_addr, backend_name, backend_addr, local_port
-                );
+                let reason = route_reason.unwrap_or(RouteReason::DefaultServer);
+                if reason == RouteReason::TransferIntent {
+                    info!(
+                        "[w{}] Transfer reconnect {} → backend {} ({}) via :{}",
+                        id, src_addr, backend_name, backend_addr, local_port
+                    );
+                    metrics::counter!("transfer_reconnects_total", "server" => backend_name.clone())
+                        .increment(1);
+                } else {
+                    info!(
+                        "[w{}] New client {} → backend {} ({}) via :{} ({})",
+                        id, src_addr, backend_name, backend_addr, local_port, reason
+                    );
+                }
                 metrics::counter!("sessions_created_total", "server" => backend_name.clone())
                     .increment(1);
             }
