@@ -423,16 +423,6 @@ impl App {
         tracing::info!("Kicked client {} (operator)", addr);
     }
 
-    /// Set the selected server as the default.
-    pub fn set_default_server(&mut self) {
-        if self.servers.is_empty() {
-            return;
-        }
-        let selected_name = self.servers[self.server_cursor].name.clone();
-        self.state.set_default_server_id(&selected_name);
-        tracing::info!("Default server changed to '{}'", selected_name);
-    }
-
     fn execute_transfer(&mut self, player_addr: SocketAddr, target_server: &str) {
         if let Some(engine) = &self.transfer_engine {
             let engine = engine.clone();
@@ -440,7 +430,7 @@ impl App {
             tokio::spawn(async move {
                 match engine.execute_transfer(player_addr, &target).await {
                     Ok(()) => {
-                        tracing::info!("Transfer {} → {} completed", player_addr, target);
+                        tracing::info!("Transfer {} → {} retry sent (awaiting reconnect)", player_addr, target);
                     }
                     Err(e) => {
                         tracing::error!("Transfer {} → {} failed: {}", player_addr, target, e);

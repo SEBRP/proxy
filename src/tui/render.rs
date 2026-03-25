@@ -75,7 +75,7 @@ pub async fn run_tui(mut app: App) -> Result<()> {
                 KeyCode::Char('4') => app.log_level = Level::DEBUG,
 
                 KeyCode::Enter => match app.focused {
-                    Panel::Servers => app.set_default_server(),
+                    Panel::Servers => {}
                     Panel::Players => app.open_transfer_popup(),
                     Panel::Logs => {}
                 },
@@ -336,9 +336,7 @@ fn draw_footer(f: &mut ratatui::Frame, area: Rect, app: &App) {
         extra.extend(shared_tui::keybind("Tab", "panel"));
         extra.extend(shared_tui::keybind("↑↓/jk", "navigate"));
         match app.focused {
-            Panel::Servers => {
-                extra.extend(shared_tui::keybind("Enter", "set default"));
-            }
+            Panel::Servers => {}
             Panel::Players => {
                 extra.extend(shared_tui::keybind("Enter", "transfer"));
                 extra.extend(shared_tui::keybind("d", "kick"));

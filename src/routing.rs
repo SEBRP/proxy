@@ -18,11 +18,33 @@ use crate::session::SessionStore;
 /// How long a triage entry survives before being discarded.
 const TRIAGE_TTL: Duration = Duration::from_secs(10);
 
+/// Why `resolve_backend()` chose a particular server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteReason {
+    TransferIntent,
+    TriageRule,
+    SteamIdRule,
+    DefaultServer,
+    Fallback,
+}
+
+impl std::fmt::Display for RouteReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TransferIntent => write!(f, "transfer"),
+            Self::TriageRule => write!(f, "triage_rule"),
+            Self::SteamIdRule => write!(f, "steamid_rule"),
+            Self::DefaultServer => write!(f, "default"),
+            Self::Fallback => write!(f, "fallback"),
+        }
+    }
+}
+
 /// Result of `resolve_backend()`.
 #[derive(Debug, Clone)]
 pub enum ResolveResult {
-    /// Route to this specific backend.
-    Server(BackendServerInfo),
+    /// Route to this specific backend, with the reason why.
+    Server(BackendServerInfo, RouteReason),
     /// No backend available — all servers offline or full.
     Reject,
 }
@@ -132,7 +154,7 @@ pub fn resolve_backend(
     {
         if let Some(server) = state.get_server(&target_name) {
             metrics::counter!("routing_decisions_total", "method" => "transfer_intent").increment(1);
-            return ResolveResult::Server(server);
+            return ResolveResult::Server(server, RouteReason::TransferIntent);
         }
     }
 
@@ -140,7 +162,7 @@ pub fn resolve_backend(
     if let Some(steam_id) = routing.get_triage(&client_addr.ip()) {
         if let Some(server) = find_rule_target(steam_id, state) {
             metrics::counter!("routing_decisions_total", "method" => "triage_rule").increment(1);
-            return ResolveResult::Server(server);
+            return ResolveResult::Server(server, RouteReason::TriageRule);
         }
     }
 
@@ -148,7 +170,7 @@ pub fn resolve_backend(
     if let Some(steam_id) = routing.get_steam_id(client_addr) {
         if let Some(server) = find_rule_target(steam_id, state) {
             metrics::counter!("routing_decisions_total", "method" => "steamid_rule").increment(1);
-            return ResolveResult::Server(server);
+            return ResolveResult::Server(server, RouteReason::SteamIdRule);
         }
     }
 
@@ -156,14 +178,14 @@ pub fn resolve_backend(
     if let Some(default) = state.default_server() {
         if default.free_slots() > 0 {
             metrics::counter!("routing_decisions_total", "method" => "default").increment(1);
-            return ResolveResult::Server(default);
+            return ResolveResult::Server(default, RouteReason::DefaultServer);
         }
     }
 
     // 5. First server with free slots (fallback)
     if let Some(server) = state.first_server_with_slots() {
         metrics::counter!("routing_decisions_total", "method" => "fallback").increment(1);
-        return ResolveResult::Server(server);
+        return ResolveResult::Server(server, RouteReason::Fallback);
     }
 
     // 6. Reject
