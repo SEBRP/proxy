@@ -275,7 +275,7 @@ fn init_tracing(is_tty: bool, log_buffer: &LogBuffer, log_dir: Option<&str>) {
     let file_layer = log_dir.map(|dir| {
         let path = PathBuf::from(dir);
         eprintln!("File logging enabled → {}", path.display());
-        let logger = file_logger::spawn_file_logger(path);
+        let logger = file_logger::spawn_file_logger(path, Some(log_buffer.clone()));
         file_logger::FileLogLayer::new(logger)
     });
 
