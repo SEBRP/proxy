@@ -201,141 +201,9 @@ impl Proxy {
 
             // ── Known client ───────────────────────────────────────────────────
             if sessions.contains(&src_addr) {
-                if sessions.is_pending_retry(&src_addr) {
-                    if sniff_disconnect(data) {
-                        info!("Client {} disconnected after transfer (expected — reconnecting to new server)", src_addr);
-                        if let Some(backend_socket) = sessions.get_backend_socket(&src_addr) {
-                            if let Some(backend_addr) = sessions.get_backend_addr(&src_addr) {
-                                let _ = backend_socket.send_to(data, backend_addr).await;
-                            }
-                        }
-                        sessions.remove(&src_addr);
-                        metrics::counter!("disconnects_total", "reason" => "transfer")
-                            .increment(1);
-                        continue;
-                    }
-                    debug!(
-                        "[w{}] Dropping packet from {} during transfer ({})",
-                        id,
-                        src_addr,
-                        describe_packet(data)
-                    );
-                    continue;
-                }
-
-                if sniff_disconnect(data) {
-                    info!(
-                        "Client {} sent disconnect — pkt: {} | hex: [{}]",
-                        src_addr,
-                        describe_packet(data),
-                        hex_prefix(data, 16),
-                    );
-                    if let Some(backend_socket) = sessions.get_backend_socket(&src_addr) {
-                        if let Some(backend_addr) = sessions.get_backend_addr(&src_addr) {
-                            let _ = backend_socket.send_to(data, backend_addr).await;
-                        }
-                    }
-                    sessions.remove(&src_addr);
-                    metrics::counter!("disconnects_total", "reason" => "client").increment(1);
-                    continue;
-                }
-
-                // Password injection may produce a new buffer for C2S_CONNECT.
-                let mut pw_injected: Option<Vec<u8>> = None;
-
-                match classify(data) {
-                    Packet::Oob(OobType::C2sConnect) => {
-                        debug!(
-                            "[w{}] {} → backend: {}",
-                            id,
-                            src_addr,
-                            describe_packet(data),
-                        );
-
-                        // Extract SteamID64 from auth ticket.
-                        if let Some(steam_id) = extract_steam_id_64_from_packet(data) {
-                            debug!("Extracted SteamID64 {} from {}", steam_id, src_addr);
-                            sessions.set_steam_id(&src_addr, steam_id);
-                            routing.insert_triage(src_addr.ip(), steam_id);
-                            metrics::counter!("steamid_extractions_total", "result" => "ok")
-                                .increment(1);
-
-                            // Check routing rules for mismatch.
-                            if let Some(session) = sessions.get_session(&src_addr) {
-                                if let Some(target) = routing::check_routing_mismatch(
-                                    steam_id,
-                                    &session.backend_name,
-                                    &state,
-                                ) {
-                                    info!(
-                                        "Routing mismatch for {} (SteamID {}) — current: {}, target: {}",
-                                        src_addr, steam_id, session.backend_name, target
-                                    );
-                                    drop(session);
-                                    sessions.set_needs_redirect(&src_addr, target);
-                                }
-                            }
-                        } else {
-                            warn!(
-                                "Failed to extract SteamID64 from {} ({} byte packet) — routing to default",
-                                src_addr,
-                                data.len(),
-                            );
-                            metrics::counter!("steamid_extractions_total", "result" => "fail")
-                                .increment(1);
-                        }
-
-                        // Inject backend password if configured.
-                        if let Some(backend_addr) = sessions.get_backend_addr(&src_addr) {
-                            if let Some(server) = state.get_server_by_addr(backend_addr) {
-                                if let Some(ref pw) = server.password {
-                                    if let Some(pkt) = inject_connect_password(data, pw) {
-                                        debug!(
-                                            "Injected password for {} → {}",
-                                            src_addr, server.server_id
-                                        );
-                                        pw_injected = Some(pkt);
-                                        metrics::counter!("password_injections_total").increment(1);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Packet::Oob(_) | Packet::OobUnknown(_) => {
-                        debug!(
-                            "[w{}] {} → backend: {}",
-                            id,
-                            src_addr,
-                            describe_packet(data),
-                        );
-                    }
-                    Packet::Channel => {
-                        if let Some(session) = sessions.get_session(&src_addr) {
-                            session
-                                .channel.last_client_seq
-                                .store(read_seq(data), Ordering::Release);
-
-                            // Post-injection fixup: Client->Backend ACK must
-                            // be decremented by 1 to undo the extra seq the
-                            // client saw from the injected retry packet.
-                            if session.channel.pending_retry.load(Ordering::Acquire) {
-                                let ack = read_ack(data);
-                                write_ack(data, ack.wrapping_sub(1));
-                            }
-                        }
-                    }
-                    Packet::Split | Packet::Unknown => {}
-                }
-
-                if let Some(backend_socket) = sessions.get_backend_socket(&src_addr) {
-                    if let Some(backend_addr) = sessions.get_backend_addr(&src_addr) {
-                        let send_buf = pw_injected.as_deref().unwrap_or(data);
-                        backend_socket.send_to(send_buf, backend_addr).await?;
-                        sessions.touch(&src_addr);
-                        metrics::counter!("packets_relayed_total", "direction" => "client_to_backend").increment(1);
-                        metrics::counter!("bytes_relayed_total", "direction" => "client_to_backend").increment(send_buf.len() as u64);
-                    }
-                }
+                Self::handle_known_client(
+                    id, &sessions, &state, &routing, data, src_addr,
+                ).await?;
                 continue;
             }
 
@@ -505,65 +373,234 @@ impl Proxy {
                 continue;
             };
 
-            let backend_addr = target.address;
-            let backend_name = target.server_id.clone();
-
-            if sessions.active_count() as u32 >= cfg.proxy.max_players {
-                warn!(
-                    "Rejecting connection from {} — max_players ({}) reached",
-                    src_addr, cfg.proxy.max_players
-                );
-                continue;
-            }
-
-            let backend_socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
-            let local_port = backend_socket.local_addr()?.port();
-
-            let channel = ChannelState::new();
-            let relay_task = spawn_backend_relay(
-                backend_socket.clone(),
-                listener.clone(),
-                src_addr,
-                backend_addr,
-                backend_name.clone(),
-                sessions.clone(),
-                channel.clone(),
-                routing.clone(),
-                daemon_client.clone(),
-            );
-
-            let session = Session::new(
-                src_addr,
-                backend_addr,
-                backend_name.clone(),
-                backend_socket.clone(),
-                relay_task,
-                channel,
-            );
-
-            let is_new = sessions.insert(session);
-            if is_new {
-                let reason = route_reason.unwrap_or(RouteReason::DefaultServer);
-                if reason == RouteReason::TransferIntent {
-                    info!(
-                        "[w{}] Transfer reconnect {} → backend {} ({}) via :{}",
-                        id, src_addr, backend_name, backend_addr, local_port
-                    );
-                    metrics::counter!("transfer_reconnects_total", "server" => backend_name.clone())
-                        .increment(1);
-                } else {
-                    info!(
-                        "[w{}] New client {} → backend {} ({}) via :{} ({})",
-                        id, src_addr, backend_name, backend_addr, local_port, reason
-                    );
-                }
-                metrics::counter!("sessions_created_total", "server" => backend_name.clone())
-                    .increment(1);
-            }
-
-            // Forward the A2S_GETCHALLENGE to the backend
-            backend_socket.send_to(data, backend_addr).await?;
+            Self::create_session(
+                id, &listener, &sessions, &routing, &daemon_client,
+                target, route_reason, src_addr, data, cfg.proxy.max_players,
+            ).await?;
         }
+    }
+
+    /// Process a packet from a known (already-connected) client.
+    async fn handle_known_client(
+        id: usize,
+        sessions: &SessionStore,
+        state: &Arc<ProxyState>,
+        routing: &RoutingState,
+        data: &mut [u8],
+        src_addr: SocketAddr,
+    ) -> Result<()> {
+        if sessions.is_pending_retry(&src_addr) {
+            if sniff_disconnect(data) {
+                info!("Client {} disconnected after transfer (expected — reconnecting to new server)", src_addr);
+                if let Some(backend_socket) = sessions.get_backend_socket(&src_addr) {
+                    if let Some(backend_addr) = sessions.get_backend_addr(&src_addr) {
+                        let _ = backend_socket.send_to(data, backend_addr).await;
+                    }
+                }
+                sessions.remove(&src_addr);
+                metrics::counter!("disconnects_total", "reason" => "transfer")
+                    .increment(1);
+                return Ok(());
+            }
+            debug!(
+                "[w{}] Dropping packet from {} during transfer ({})",
+                id,
+                src_addr,
+                describe_packet(data)
+            );
+            return Ok(());
+        }
+
+        if sniff_disconnect(data) {
+            info!(
+                "Client {} sent disconnect — pkt: {} | hex: [{}]",
+                src_addr,
+                describe_packet(data),
+                hex_prefix(data, 16),
+            );
+            if let Some(backend_socket) = sessions.get_backend_socket(&src_addr) {
+                if let Some(backend_addr) = sessions.get_backend_addr(&src_addr) {
+                    let _ = backend_socket.send_to(data, backend_addr).await;
+                }
+            }
+            sessions.remove(&src_addr);
+            metrics::counter!("disconnects_total", "reason" => "client").increment(1);
+            return Ok(());
+        }
+
+        // Password injection may produce a new buffer for C2S_CONNECT.
+        let mut pw_injected: Option<Vec<u8>> = None;
+
+        match classify(data) {
+            Packet::Oob(OobType::C2sConnect) => {
+                debug!(
+                    "[w{}] {} → backend: {}",
+                    id,
+                    src_addr,
+                    describe_packet(data),
+                );
+
+                // Extract SteamID64 from auth ticket.
+                if let Some(steam_id) = extract_steam_id_64_from_packet(data) {
+                    debug!("Extracted SteamID64 {} from {}", steam_id, src_addr);
+                    sessions.set_steam_id(&src_addr, steam_id);
+                    routing.insert_triage(src_addr.ip(), steam_id);
+                    metrics::counter!("steamid_extractions_total", "result" => "ok")
+                        .increment(1);
+
+                    // Check routing rules for mismatch.
+                    if let Some(session) = sessions.get_session(&src_addr) {
+                        if let Some(target) = routing::check_routing_mismatch(
+                            steam_id,
+                            &session.backend_name,
+                            state,
+                        ) {
+                            info!(
+                                "Routing mismatch for {} (SteamID {}) — current: {}, target: {}",
+                                src_addr, steam_id, session.backend_name, target
+                            );
+                            drop(session);
+                            sessions.set_needs_redirect(&src_addr, target);
+                        }
+                    }
+                } else {
+                    warn!(
+                        "Failed to extract SteamID64 from {} ({} byte packet) — routing to default",
+                        src_addr,
+                        data.len(),
+                    );
+                    metrics::counter!("steamid_extractions_total", "result" => "fail")
+                        .increment(1);
+                }
+
+                // Inject backend password if configured.
+                if let Some(backend_addr) = sessions.get_backend_addr(&src_addr) {
+                    if let Some(server) = state.get_server_by_addr(backend_addr) {
+                        if let Some(ref pw) = server.password {
+                            if let Some(pkt) = inject_connect_password(data, pw) {
+                                debug!(
+                                    "Injected password for {} → {}",
+                                    src_addr, server.server_id
+                                );
+                                pw_injected = Some(pkt);
+                                metrics::counter!("password_injections_total").increment(1);
+                            }
+                        }
+                    }
+                }
+            }
+            Packet::Oob(_) | Packet::OobUnknown(_) => {
+                debug!(
+                    "[w{}] {} → backend: {}",
+                    id,
+                    src_addr,
+                    describe_packet(data),
+                );
+            }
+            Packet::Channel => {
+                if let Some(session) = sessions.get_session(&src_addr) {
+                    session
+                        .channel.last_client_seq
+                        .store(read_seq(data), Ordering::Release);
+
+                    // Post-injection fixup: Client->Backend ACK must
+                    // be decremented by 1 to undo the extra seq the
+                    // client saw from the injected retry packet.
+                    if session.channel.pending_retry.load(Ordering::Acquire) {
+                        let ack = read_ack(data);
+                        write_ack(data, ack.wrapping_sub(1));
+                    }
+                }
+            }
+            Packet::Split | Packet::Unknown => {}
+        }
+
+        if let Some(backend_socket) = sessions.get_backend_socket(&src_addr) {
+            if let Some(backend_addr) = sessions.get_backend_addr(&src_addr) {
+                let send_buf = pw_injected.as_deref().unwrap_or(data);
+                backend_socket.send_to(send_buf, backend_addr).await?;
+                sessions.touch(&src_addr);
+                metrics::counter!("packets_relayed_total", "direction" => "client_to_backend").increment(1);
+                metrics::counter!("bytes_relayed_total", "direction" => "client_to_backend").increment(send_buf.len() as u64);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Create a new session for a client and forward the initial packet to the backend.
+    #[allow(clippy::too_many_arguments)]
+    async fn create_session(
+        id: usize,
+        listener: &Arc<UdpSocket>,
+        sessions: &SessionStore,
+        routing: &RoutingState,
+        daemon_client: &Option<DaemonClientHandle>,
+        target: crate::proxy_state::BackendServerInfo,
+        route_reason: Option<RouteReason>,
+        src_addr: SocketAddr,
+        data: &[u8],
+        max_players: u32,
+    ) -> Result<()> {
+        let backend_addr = target.address;
+        let backend_name = target.server_id.clone();
+
+        if sessions.active_count() as u32 >= max_players {
+            warn!(
+                "Rejecting connection from {} — max_players ({}) reached",
+                src_addr, max_players
+            );
+            return Ok(());
+        }
+
+        let backend_socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+        let local_port = backend_socket.local_addr()?.port();
+
+        let channel = ChannelState::new();
+        let relay_task = spawn_backend_relay(
+            backend_socket.clone(),
+            listener.clone(),
+            src_addr,
+            backend_addr,
+            backend_name.clone(),
+            sessions.clone(),
+            channel.clone(),
+            routing.clone(),
+            daemon_client.clone(),
+        );
+
+        let session = Session::new(
+            src_addr,
+            backend_addr,
+            backend_name.clone(),
+            backend_socket.clone(),
+            relay_task,
+            channel,
+        );
+
+        let is_new = sessions.insert(session);
+        if is_new {
+            let reason = route_reason.unwrap_or(RouteReason::DefaultServer);
+            if reason == RouteReason::TransferIntent {
+                info!(
+                    "[w{}] Transfer reconnect {} → backend {} ({}) via :{}",
+                    id, src_addr, backend_name, backend_addr, local_port
+                );
+                metrics::counter!("transfer_reconnects_total", "server" => backend_name.clone())
+                    .increment(1);
+            } else {
+                info!(
+                    "[w{}] New client {} → backend {} ({}) via :{} ({})",
+                    id, src_addr, backend_name, backend_addr, local_port, reason
+                );
+            }
+            metrics::counter!("sessions_created_total", "server" => backend_name.clone())
+                .increment(1);
+        }
+
+        // Forward the A2S_GETCHALLENGE to the backend
+        backend_socket.send_to(data, backend_addr).await?;
+        Ok(())
     }
 
     async fn handle_stateless_query(
