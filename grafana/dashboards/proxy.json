@@ -41,6 +41,16 @@
         "hide": 0
       },
       {
+        "name": "instance",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "${datasource}" },
+        "query": "label_values(sessions_active{job=\"sv-proxy\"}, instance)",
+        "refresh": 2,
+        "includeAll": true,
+        "multi": true,
+        "current": { "text": "All", "value": "$__all" }
+      },
+      {
         "name": "server",
         "type": "query",
         "datasource": { "type": "prometheus", "uid": "${datasource}" },
@@ -91,7 +101,7 @@
       },
       "options": { "graphMode": "area", "colorMode": "background", "textMode": "auto" },
       "targets": [
-        { "expr": "sessions_active", "legendFormat": "Active" }
+        { "expr": "sessions_active{instance=~\"$instance\"}", "legendFormat": "Active" }
       ]
     },
     {
@@ -116,7 +126,7 @@
       },
       "options": { "graphMode": "none", "colorMode": "background", "textMode": "auto" },
       "targets": [
-        { "expr": "daemon_connected", "legendFormat": "Daemon" }
+        { "expr": "daemon_connected{instance=~\"$instance\"}", "legendFormat": "Daemon" }
       ]
     },
     {
@@ -140,7 +150,7 @@
       },
       "options": { "graphMode": "area", "colorMode": "background", "textMode": "auto" },
       "targets": [
-        { "expr": "daemon_cache_age_seconds", "legendFormat": "Cache Age" }
+        { "expr": "daemon_cache_age_seconds{instance=~\"$instance\"}", "legendFormat": "Cache Age" }
       ]
     },
     {
@@ -156,7 +166,7 @@
       },
       "options": { "graphMode": "none", "colorMode": "background", "textMode": "auto" },
       "targets": [
-        { "expr": "time() - process_start_time_seconds", "legendFormat": "Uptime" }
+        { "expr": "time() - process_start_time_seconds{instance=~\"$instance\"}", "legendFormat": "Uptime" }
       ]
     },
     {
@@ -173,7 +183,7 @@
       },
       "options": { "graphMode": "area", "colorMode": "background", "textMode": "auto" },
       "targets": [
-        { "expr": "sum(rate(sessions_created_total[5m]))", "legendFormat": "Conn/s" }
+        { "expr": "sum(rate(sessions_created_total{instance=~\"$instance\"}[5m]))", "legendFormat": "Conn/s" }
       ]
     },
     {
@@ -197,7 +207,7 @@
       },
       "options": { "graphMode": "area", "colorMode": "background", "textMode": "auto" },
       "targets": [
-        { "expr": "increase(rate_limited_total[1m])", "legendFormat": "Rate Limited" }
+        { "expr": "increase(rate_limited_total{instance=~\"$instance\"}[1m])", "legendFormat": "Rate Limited" }
       ]
     },
 
@@ -220,8 +230,8 @@
       },
       "options": { "tooltip": { "mode": "multi" } },
       "targets": [
-        { "expr": "sessions_active", "legendFormat": "Total Active" },
-        { "expr": "sessions_active_per_server{server=~\"$server\"}", "legendFormat": "{{server}}" }
+        { "expr": "sessions_active{instance=~\"$instance\"}", "legendFormat": "Total Active" },
+        { "expr": "sessions_active_per_server{instance=~\"$instance\", server=~\"$server\"}", "legendFormat": "{{server}}" }
       ]
     },
     {
@@ -237,7 +247,7 @@
         }
       },
       "targets": [
-        { "expr": "increase(sessions_created_total{server=~\"$server\"}[1m])", "legendFormat": "{{server}}" }
+        { "expr": "increase(sessions_created_total{instance=~\"$instance\", server=~\"$server\"}[1m])", "legendFormat": "{{server}}" }
       ]
     },
     {
@@ -252,7 +262,7 @@
         "cellGap": 1
       },
       "targets": [
-        { "expr": "increase(session_duration_seconds_bucket[5m])", "legendFormat": "{{le}}", "format": "heatmap" }
+        { "expr": "increase(session_duration_seconds_bucket{instance=~\"$instance\"}[5m])", "legendFormat": "{{le}}", "format": "heatmap" }
       ]
     },
     {
@@ -268,7 +278,7 @@
         }
       },
       "targets": [
-        { "expr": "increase(disconnects_total[1m]) > 0", "legendFormat": "{{reason}}" }
+        { "expr": "increase(disconnects_total{instance=~\"$instance\"}[1m]) > 0", "legendFormat": "{{reason}}" }
       ]
     },
     {
@@ -284,7 +294,7 @@
         }
       },
       "targets": [
-        { "expr": "increase(sessions_reaped_total[1m])", "legendFormat": "Reaped" }
+        { "expr": "increase(sessions_reaped_total{instance=~\"$instance\"}[1m])", "legendFormat": "Reaped" }
       ]
     },
     {
@@ -300,7 +310,7 @@
         }
       },
       "targets": [
-        { "expr": "increase(connections_rejected_offline_total[1m])", "legendFormat": "Rejected (offline)" }
+        { "expr": "increase(connections_rejected_offline_total{instance=~\"$instance\"}[1m])", "legendFormat": "Rejected (offline)" }
       ]
     },
 
@@ -324,8 +334,8 @@
       },
       "options": { "tooltip": { "mode": "multi" } },
       "targets": [
-        { "expr": "rate(packets_relayed_total{direction=\"client_to_backend\"}[5m])", "legendFormat": "Client → Backend" },
-        { "expr": "rate(packets_relayed_total{direction=\"backend_to_client\"}[5m])", "legendFormat": "Backend → Client" }
+        { "expr": "rate(packets_relayed_total{instance=~\"$instance\", direction=\"client_to_backend\"}[5m])", "legendFormat": "Client → Backend" },
+        { "expr": "rate(packets_relayed_total{instance=~\"$instance\", direction=\"backend_to_client\"}[5m])", "legendFormat": "Backend → Client" }
       ]
     },
     {
@@ -342,8 +352,8 @@
       },
       "options": { "tooltip": { "mode": "multi" } },
       "targets": [
-        { "expr": "rate(bytes_relayed_total{direction=\"client_to_backend\"}[5m])", "legendFormat": "Client → Backend" },
-        { "expr": "rate(bytes_relayed_total{direction=\"backend_to_client\"}[5m])", "legendFormat": "Backend → Client" }
+        { "expr": "rate(bytes_relayed_total{instance=~\"$instance\", direction=\"client_to_backend\"}[5m])", "legendFormat": "Client → Backend" },
+        { "expr": "rate(bytes_relayed_total{instance=~\"$instance\", direction=\"backend_to_client\"}[5m])", "legendFormat": "Backend → Client" }
       ]
     },
 
@@ -366,7 +376,7 @@
         }
       },
       "targets": [
-        { "expr": "rate(queries_handled_total[5m])", "legendFormat": "{{handler}}" }
+        { "expr": "rate(queries_handled_total{instance=~\"$instance\"}[5m])", "legendFormat": "{{handler}}" }
       ]
     },
     {
@@ -382,7 +392,7 @@
         }
       },
       "targets": [
-        { "expr": "rate(queries_relayed_total[5m])", "legendFormat": "Relayed" }
+        { "expr": "rate(queries_relayed_total{instance=~\"$instance\"}[5m])", "legendFormat": "Relayed" }
       ]
     },
 
@@ -405,7 +415,7 @@
         }
       },
       "targets": [
-        { "expr": "increase(transfers_total{target=~\"$server\"}[1m])", "legendFormat": "{{target}} ({{result}})" }
+        { "expr": "increase(transfers_total{instance=~\"$instance\", target=~\"$server\"}[1m])", "legendFormat": "{{target}} ({{result}})" }
       ]
     },
     {
@@ -421,9 +431,9 @@
         }
       },
       "targets": [
-        { "expr": "histogram_quantile(0.50, sum(rate(transfer_duration_seconds_bucket[5m])) by (le))", "legendFormat": "p50" },
-        { "expr": "histogram_quantile(0.95, sum(rate(transfer_duration_seconds_bucket[5m])) by (le))", "legendFormat": "p95" },
-        { "expr": "histogram_quantile(0.99, sum(rate(transfer_duration_seconds_bucket[5m])) by (le))", "legendFormat": "p99" }
+        { "expr": "histogram_quantile(0.50, sum(rate(transfer_duration_seconds_bucket{instance=~\"$instance\"}[5m])) by (le))", "legendFormat": "p50" },
+        { "expr": "histogram_quantile(0.95, sum(rate(transfer_duration_seconds_bucket{instance=~\"$instance\"}[5m])) by (le))", "legendFormat": "p95" },
+        { "expr": "histogram_quantile(0.99, sum(rate(transfer_duration_seconds_bucket{instance=~\"$instance\"}[5m])) by (le))", "legendFormat": "p99" }
       ]
     },
     {
@@ -438,7 +448,7 @@
         "cellGap": 1
       },
       "targets": [
-        { "expr": "increase(transfer_duration_seconds_bucket[5m])", "legendFormat": "{{le}}", "format": "heatmap" }
+        { "expr": "increase(transfer_duration_seconds_bucket{instance=~\"$instance\"}[5m])", "legendFormat": "{{le}}", "format": "heatmap" }
       ]
     },
     {
@@ -454,7 +464,7 @@
         }
       },
       "targets": [
-        { "expr": "increase(transfer_reconnects_total{server=~\"$server\"}[1m])", "legendFormat": "{{server}}" }
+        { "expr": "increase(transfer_reconnects_total{instance=~\"$instance\", server=~\"$server\"}[1m])", "legendFormat": "{{server}}" }
       ]
     },
 
@@ -477,7 +487,7 @@
         }
       },
       "targets": [
-        { "expr": "increase(routing_decisions_total[1m]) > 0", "legendFormat": "{{method}}" }
+        { "expr": "increase(routing_decisions_total{instance=~\"$instance\"}[1m]) > 0", "legendFormat": "{{method}}" }
       ]
     },
     {
@@ -493,7 +503,7 @@
         }
       },
       "targets": [
-        { "expr": "increase(steamid_extractions_total[1m])", "legendFormat": "{{result}}" }
+        { "expr": "increase(steamid_extractions_total{instance=~\"$instance\"}[1m])", "legendFormat": "{{result}}" }
       ]
     },
     {
@@ -509,7 +519,7 @@
         }
       },
       "targets": [
-        { "expr": "increase(triage_insertions_total[1m])", "legendFormat": "Triage Insertions" }
+        { "expr": "increase(triage_insertions_total{instance=~\"$instance\"}[1m])", "legendFormat": "Triage Insertions" }
       ]
     },
     {
@@ -525,7 +535,7 @@
         }
       },
       "targets": [
-        { "expr": "increase(triage_redirects_total[1m])", "legendFormat": "{{target}}" }
+        { "expr": "increase(triage_redirects_total{instance=~\"$instance\"}[1m])", "legendFormat": "{{target}}" }
       ]
     },
     {
@@ -541,7 +551,7 @@
         }
       },
       "targets": [
-        { "expr": "increase(password_injections_total[1m])", "legendFormat": "Injections" }
+        { "expr": "increase(password_injections_total{instance=~\"$instance\"}[1m])", "legendFormat": "Injections" }
       ]
     },
 
@@ -564,9 +574,9 @@
         }
       },
       "targets": [
-        { "expr": "histogram_quantile(0.50, sum(rate(connect_to_play_seconds_bucket[5m])) by (le))", "legendFormat": "p50" },
-        { "expr": "histogram_quantile(0.95, sum(rate(connect_to_play_seconds_bucket[5m])) by (le))", "legendFormat": "p95" },
-        { "expr": "histogram_quantile(0.99, sum(rate(connect_to_play_seconds_bucket[5m])) by (le))", "legendFormat": "p99" }
+        { "expr": "histogram_quantile(0.50, sum(rate(connect_to_play_seconds_bucket{instance=~\"$instance\"}[5m])) by (le))", "legendFormat": "p50" },
+        { "expr": "histogram_quantile(0.95, sum(rate(connect_to_play_seconds_bucket{instance=~\"$instance\"}[5m])) by (le))", "legendFormat": "p95" },
+        { "expr": "histogram_quantile(0.99, sum(rate(connect_to_play_seconds_bucket{instance=~\"$instance\"}[5m])) by (le))", "legendFormat": "p99" }
       ]
     },
     {
@@ -581,7 +591,7 @@
         "cellGap": 1
       },
       "targets": [
-        { "expr": "increase(connect_to_play_seconds_bucket[5m])", "legendFormat": "{{le}}", "format": "heatmap" }
+        { "expr": "increase(connect_to_play_seconds_bucket{instance=~\"$instance\"}[5m])", "legendFormat": "{{le}}", "format": "heatmap" }
       ]
     },
 
@@ -615,7 +625,7 @@
         }
       },
       "targets": [
-        { "expr": "daemon_connected", "legendFormat": "Daemon" }
+        { "expr": "daemon_connected{instance=~\"$instance\"}", "legendFormat": "Daemon" }
       ]
     },
     {
@@ -631,7 +641,7 @@
         }
       },
       "targets": [
-        { "expr": "increase(daemon_reconnects_total[1m])", "legendFormat": "Reconnects" }
+        { "expr": "increase(daemon_reconnects_total{instance=~\"$instance\"}[1m])", "legendFormat": "Reconnects" }
       ]
     },
     {
@@ -647,7 +657,7 @@
         }
       },
       "targets": [
-        { "expr": "increase(daemon_events_received_total[1m]) > 0", "legendFormat": "{{event_type}}" }
+        { "expr": "increase(daemon_events_received_total{instance=~\"$instance\"}[1m]) > 0", "legendFormat": "{{event_type}}" }
       ]
     },
     {
@@ -671,7 +681,7 @@
         }
       },
       "targets": [
-        { "expr": "daemon_cache_age_seconds", "legendFormat": "Cache Age" }
+        { "expr": "daemon_cache_age_seconds{instance=~\"$instance\"}", "legendFormat": "Cache Age" }
       ]
     },
     {
@@ -687,7 +697,7 @@
         }
       },
       "targets": [
-        { "expr": "increase(config_reloads_total[1m]) > 0", "legendFormat": "{{result}}" }
+        { "expr": "increase(config_reloads_total{instance=~\"$instance\"}[1m]) > 0", "legendFormat": "{{result}}" }
       ]
     },
     {
@@ -710,7 +720,7 @@
         }
       },
       "targets": [
-        { "expr": "increase(relay_panics_total[1m])", "legendFormat": "Panics" }
+        { "expr": "increase(relay_panics_total{instance=~\"$instance\"}[1m])", "legendFormat": "Panics" }
       ]
     },
 
@@ -732,7 +742,7 @@
       },
       "options": { "orientation": "horizontal" },
       "targets": [
-        { "expr": "disconnects_total", "legendFormat": "{{reason}}", "instant": true }
+        { "expr": "disconnects_total{instance=~\"$instance\"}", "legendFormat": "{{reason}}", "instant": true }
       ]
     },
     {
@@ -747,7 +757,7 @@
       },
       "options": { "orientation": "horizontal" },
       "targets": [
-        { "expr": "routing_decisions_total", "legendFormat": "{{method}}", "instant": true }
+        { "expr": "routing_decisions_total{instance=~\"$instance\"}", "legendFormat": "{{method}}", "instant": true }
       ]
     },
     {
@@ -762,7 +772,7 @@
       },
       "options": { "orientation": "horizontal" },
       "targets": [
-        { "expr": "sessions_created_total", "legendFormat": "{{server}}", "instant": true }
+        { "expr": "sessions_created_total{instance=~\"$instance\"}", "legendFormat": "{{server}}", "instant": true }
       ]
     }
   ]
