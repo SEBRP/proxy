@@ -278,7 +278,6 @@ async fn single_client_round_trip() {
     );
 
     assert_eq!(sessions.active_count(), 1);
-    assert_eq!(sessions.total_created(), 1);
 
     handle.abort();
 }
@@ -330,7 +329,7 @@ async fn same_client_reuses_session() {
         port_1, port_2,
         "Same client must reuse the same ephemeral port"
     );
-    assert_eq!(sessions.total_created(), 1);
+    assert_eq!(sessions.active_count(), 1, "Same client must not create a second session");
 
     handle.abort();
 }
@@ -353,7 +352,6 @@ async fn session_timeout_reaping() {
     let expired = sessions.expire_inactive(Duration::from_millis(10), Duration::from_millis(10));
     assert_eq!(expired.len(), 1);
     assert_eq!(sessions.active_count(), 0);
-    assert_eq!(sessions.total_created(), 1);
 
     handle.abort();
 }
@@ -380,7 +378,6 @@ async fn reconnect_after_reap() {
     let (len, port_2) = recv_timeout(&backend, &mut buf, 500, "reconnect").await;
     assert_eq!(&buf[..len], &handshake[..]);
     assert_eq!(sessions.active_count(), 1);
-    assert_eq!(sessions.total_created(), 2);
     let _ = (port_1, port_2);
 
     handle.abort();

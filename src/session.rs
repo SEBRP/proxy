@@ -125,7 +125,6 @@ pub struct TransferIntent {
 #[derive(Debug, Clone)]
 pub struct SessionStore {
     inner: Arc<DashMap<SessionId, Session>>,
-    total_created: Arc<AtomicU64>,
     /// Maps client IP → target backend for reconnecting clients.
     /// Keyed by IP (not IP:port) because the client port changes on reconnect.
     /// Cleared after use or after expiry.
@@ -143,7 +142,6 @@ impl SessionStore {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(DashMap::new()),
-            total_created: Arc::new(AtomicU64::new(0)),
             transfer_intents: Arc::new(DashMap::new()),
             routing: None,
             disconnect_tx: None,
@@ -167,7 +165,6 @@ impl SessionStore {
         match self.inner.entry(client_addr) {
             Entry::Vacant(e) => {
                 e.insert(session);
-                self.total_created.fetch_add(1, Ordering::Relaxed);
                 self.update_gauges();
                 true
             }
@@ -344,10 +341,6 @@ impl SessionStore {
         self.inner.iter().map(|entry| *entry.key()).collect()
     }
 
-    pub fn total_created(&self) -> u64 {
-        self.total_created.load(Ordering::Relaxed)
-    }
-
     /// Find and remove sessions that have been idle longer than `timeout`.
     /// Pending-retry (mid-transfer) sessions use `transfer_timeout` instead,
     /// which should match the transfer intent TTL — if the client hasn't
@@ -443,6 +436,27 @@ impl SessionStore {
             .collect()
     }
 
+    /// Snapshot of all sessions that have a known SteamID64 (i.e. completed handshake).
+    /// Used to re-report connected clients to the daemon after a reconnect.
+    pub fn connected_clients_snapshot(&self) -> Vec<ConnectedClientSnapshot> {
+        self.inner
+            .iter()
+            .filter_map(|entry| {
+                let s = entry.value();
+                let steam_id = s.channel.steam_id_64.load(Ordering::Acquire);
+                if steam_id == 0 {
+                    return None;
+                }
+                Some(ConnectedClientSnapshot {
+                    steam_id_64: steam_id,
+                    client_ip: s.client_addr.ip().to_string(),
+                    client_port: s.client_addr.port(),
+                    backend_server_id: s.backend_name.clone(),
+                })
+            })
+            .collect()
+    }
+
     pub fn server_counts(&self) -> Vec<(String, usize)> {
         let mut result: Vec<_> = self.count_by_server().into_iter().collect();
         result.sort_by(|a, b| a.0.cmp(&b.0));
@@ -478,6 +492,11 @@ impl SessionStore {
             let steam_id = session.channel.steam_id_64.load(Ordering::Acquire);
             if steam_id != 0 {
                 let _ = tx.send(steam_id);
+            } else {
+                tracing::warn!(
+                    "Disconnect for {} → {} skipped: SteamID not yet identified (pre-handshake disconnect)",
+                    session.client_addr, session.backend_name,
+                );
             }
         }
     }
@@ -495,4 +514,14 @@ pub struct SessionSnapshot {
     pub backend_addr: SocketAddr,
     pub backend_name: String,
     pub connected_secs: u64,
+}
+
+/// A snapshot of a fully-authenticated session, used to re-report
+/// connected clients to the daemon after a reconnect.
+#[derive(Debug, Clone)]
+pub struct ConnectedClientSnapshot {
+    pub steam_id_64: u64,
+    pub client_ip: String,
+    pub client_port: u16,
+    pub backend_server_id: String,
 }
