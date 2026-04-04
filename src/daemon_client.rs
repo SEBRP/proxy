@@ -284,6 +284,33 @@ async fn connect_and_run(
     handle.set_status(DaemonClientStatus::Connected);
     metrics::gauge!("daemon_connected").set(1.0);
 
+    // ── Re-report already-connected clients ──────────────────────────
+    // On a fresh registration (first connect or reconnect after daemon
+    // restart) the daemon's ProxyEntry has empty connected_steam_ids.
+    // Re-report every session that already completed the handshake so
+    // the daemon's player count and routing stay accurate.
+    let existing = sessions.connected_clients_snapshot();
+    if !existing.is_empty() {
+        info!(
+            "Daemon client: re-reporting {} already-connected client(s) to new session",
+            existing.len()
+        );
+        for c in existing {
+            if let Err(e) = client
+                .report_client_connect(proto::ReportClientConnectRequest {
+                    session_id: session_id.clone(),
+                    steam_id_64: c.steam_id_64.to_string(),
+                    client_ip: c.client_ip,
+                    client_port: c.client_port as u32,
+                    backend_server_id: c.backend_server_id,
+                })
+                .await
+            {
+                warn!("Daemon client: re-report connect failed: {}", e);
+            }
+        }
+    }
+
     // ── Subscribe ────────────────────────────────────────────────────
     let mut stream = client
         .subscribe(proto::ProxySubscribeRequest {

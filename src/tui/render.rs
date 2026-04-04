@@ -36,13 +36,9 @@ pub(super) fn draw_ui(f: &mut ratatui::Frame, app: &mut App) {
 
 fn draw_header(f: &mut ratatui::Frame, area: Rect, app: &App) {
     let active = app.sessions.active_count();
-    let total = app.sessions.total_created();
 
     let mut title_spans: Vec<Span> = vec![Span::styled(
-        format!(
-            " sv-proxy │ Players: {} │ Total sessions: {} ",
-            active, total
-        ),
+        format!(" sv-proxy │ Players: {} ", active),
         Style::default().fg(Color::Cyan),
     )];
 
