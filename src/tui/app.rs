@@ -104,6 +104,7 @@ pub struct App {
     pub server_cursor: usize,
     pub player_cursor: usize,
     pub log_scroll: usize,
+    pub auto_scroll: bool,
     pub log_level: Level,
     pub servers: Vec<ServerRow>,
     pub players: Vec<SessionSnapshot>,
@@ -133,6 +134,7 @@ impl App {
             server_cursor: 0,
             player_cursor: 0,
             log_scroll: 0,
+            auto_scroll: true,
             log_level: Level::INFO,
             servers: Vec::new(),
             players: Vec::new(),
@@ -180,7 +182,7 @@ impl App {
                     name: s.server_id.clone(),
                     address: s.address.to_string(),
                     players: player_count,
-                    max_players: s.max_players as u32,
+                    max_players: s.effective_max() as u32,
                     is_default: s.server_id == **default_id,
                 }
             })
@@ -209,6 +211,7 @@ impl App {
             }
             Panel::Logs => {
                 self.log_scroll = self.log_scroll.saturating_sub(1);
+                self.auto_scroll = false;
             }
         }
     }
@@ -226,9 +229,7 @@ impl App {
                 }
             }
             Panel::Logs => {
-                if !self.logs.is_empty() {
-                    self.log_scroll = (self.log_scroll + 1).min(self.logs.len().saturating_sub(1));
-                }
+                self.log_scroll = self.log_scroll.saturating_add(1);
             }
         }
     }
@@ -263,7 +264,7 @@ impl App {
                         name: s.server_id.clone(),
                         address: s.address.to_string(),
                         players: player_count,
-                        max_players: s.max_players as u32,
+                        max_players: s.effective_max() as u32,
                     }
                 })
                 .collect();

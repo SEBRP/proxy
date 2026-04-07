@@ -9,12 +9,9 @@ use anyhow::Result;
 use arc_swap::ArcSwap;
 use tokio::net::UdpSocket;
 use tracing::info;
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::util::SubscriberInitExt;
 
-use multi_server_common::file_logger;
-use multi_server_common::log_buffer::{LogBuffer, TuiLogLayer};
+use multi_server_common::log_buffer::LogBuffer;
+use multi_server_common::{metrics_init, tracing_init};
 use sv_proxy::ProxyState;
 use sv_proxy::config::Config;
 use sv_proxy::daemon_client::spawn_daemon_client;
@@ -36,14 +33,15 @@ async fn main() -> Result<()> {
     let log_dir = config.proxy.log_dir.clone();
 
     let is_tty = std::io::stdout().is_terminal();
-    init_tracing(is_tty, &log_buffer, log_dir.as_deref());
+    tracing_init::init_tracing(is_tty, &log_buffer, log_dir.as_deref());
     info!("Loaded config from {:?}", config_path);
 
     if let Some(addr) = config.proxy.metrics_bind {
         use metrics_exporter_prometheus::Matcher;
         let handshake_buckets = vec![0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0];
-        metrics_exporter_prometheus::PrometheusBuilder::new()
-            .set_buckets_for_metric(
+        let session_buckets = vec![1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0];
+        let bound = metrics_init::init_prometheus(&addr.to_string(), move |b| {
+            b.set_buckets_for_metric(
                 Matcher::Prefix("transfer_duration".to_string()),
                 &handshake_buckets,
             )
@@ -55,13 +53,11 @@ async fn main() -> Result<()> {
             .expect("invalid connect_to_play buckets")
             .set_buckets_for_metric(
                 Matcher::Prefix("session_duration".to_string()),
-                &[1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0],
+                &session_buckets,
             )
             .expect("invalid session_duration buckets")
-            .with_http_listener(addr)
-            .install()
-            .expect("Failed to install Prometheus exporter");
-        info!("Prometheus metrics on http://{}/metrics", addr);
+        })?;
+        info!("Prometheus metrics on http://{}/metrics", bound);
     }
 
     // Record process start time for uptime calculation in Prometheus
@@ -267,32 +263,3 @@ async fn disconnect_all_clients(sessions: &SessionStore, listener: &Arc<UdpSocke
     }
 }
 
-fn init_tracing(is_tty: bool, log_buffer: &LogBuffer, log_dir: Option<&str>) {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-
-    // Optional file-logging layer — writes to <log_dir>/YYYY/MM/DD.log on a
-    // dedicated OS thread so it never blocks the async runtime.
-    let file_layer = log_dir.map(|dir| {
-        let path = PathBuf::from(dir);
-        eprintln!("File logging enabled → {}", path.display());
-        let logger = file_logger::spawn_file_logger(path, Some(log_buffer.clone()));
-        file_logger::FileLogLayer::new(logger)
-    });
-
-    if is_tty {
-        // TUI mode: only use the custom layer (no stdout, TUI owns the screen)
-        tracing_subscriber::registry()
-            .with(filter)
-            .with(TuiLogLayer::new(log_buffer.clone()))
-            .with(file_layer)
-            .init();
-    } else {
-        // Headless: standard fmt to stdout + log buffer
-        tracing_subscriber::registry()
-            .with(filter)
-            .with(tracing_subscriber::fmt::layer().with_target(false))
-            .with(TuiLogLayer::new(log_buffer.clone()))
-            .with(file_layer)
-            .init();
-    }
-}

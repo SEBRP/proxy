@@ -68,6 +68,10 @@ pub struct DaemonConfig {
     pub address: String,
     /// Unique identifier for this proxy instance.
     pub proxy_id: String,
+    /// Public address (ip:port) players use to connect to this proxy.
+    /// Sent to the daemon so other proxies and game servers can reference it
+    /// in rejection messages (e.g. "try connecting to 1.2.3.4:27015 instead").
+    pub public_address: String,
     /// TLS configuration. When omitted, connects without TLS (for
     /// local Docker networks).
     #[serde(default)]
@@ -122,6 +126,16 @@ pub struct SteamAuthConfig {
     /// `version` in a vanilla GMod server console (e.g. `"2024.10.01"`).
     #[serde(default = "default_game_version")]
     pub version: String,
+
+    /// ISO 3166-1 alpha-2 country code (e.g. `"de"`, `"us"`).
+    /// Sets the country flag shown next to the server name in the
+    /// GMod server browser via `sv_location`.
+    #[serde(default)]
+    pub sv_location: Option<String>,
+
+    /// Loading screen URL shown to clients while connecting.
+    #[serde(default)]
+    pub sv_loadingurl: Option<String>,
 }
 
 fn default_hostname() -> String {

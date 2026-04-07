@@ -24,6 +24,8 @@ service ProxyService {
 
 message RegisterProxyRequest {
   string proxy_id = 1;
+  // Public address (ip:port) players use to connect to this proxy.
+  string proxy_address = 2;
 }
 
 message RegisterProxyResponse {
@@ -38,6 +40,14 @@ message ProxyConfig {
   repeated RoutingRule   routing_rules = 2;
   string                 default_server_id  = 3;
   string                 offline_message    = 4;
+  // Other proxies in the network (used for "server full" messages).
+  repeated ProxyInfo     proxies            = 5;
+}
+
+// A proxy instance in the network.
+message ProxyInfo {
+  string proxy_id = 1;
+  string address  = 2;  // ip:port players connect to
 }
 
 message BackendServer {
@@ -74,6 +84,7 @@ message ProxyEvent {
     FullConfigUpdate    full_config    = 4;
     TransferCommand     transfer_cmd   = 5;
     ServerRemovedUpdate server_removed = 6;
+    ProxyListUpdate     proxy_list     = 7;
   }
 }
 
@@ -106,6 +117,11 @@ message RoutingRulesUpdate {
 // Full config snapshot (sent on daemon startup-ready or default server change).
 message FullConfigUpdate {
   ProxyConfig config = 1;
+}
+
+// Online proxy list changed (proxy registered or disconnected).
+message ProxyListUpdate {
+  repeated ProxyInfo proxies = 1;
 }
 
 // Daemon-initiated player transfer.

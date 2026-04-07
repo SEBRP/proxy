@@ -337,6 +337,13 @@ fn steam_auth_thread(
     let initial_hostname = steam_cfg.resolve_hostname(0, max_players);
     server.set_server_name(&initial_hostname);
 
+    if let Some(ref loc) = steam_cfg.sv_location {
+        server.set_key_value("loc", loc);
+    }
+    if let Some(ref url) = steam_cfg.sv_loadingurl {
+        server.set_key_value("sv_loadingurl", url);
+    }
+
     let master_connected = Arc::new(AtomicBool::new(false));
 
     // Register callbacks BEFORE log_on so we don't miss the initial events.

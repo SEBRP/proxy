@@ -189,17 +189,21 @@ fn draw_players(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
     f.render_stateful_widget(table, area, &mut state);
 }
 
-fn draw_logs(f: &mut ratatui::Frame, area: Rect, app: &App) {
-    shared_tui::draw_tracing_log_panel(
+fn draw_logs(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
+    let rendered_scroll = shared_tui::draw_tracing_log_panel(
         f,
         area,
         "Logs",
         app.focused == Panel::Logs,
         &app.logs,
         app.log_level,
-        true,
+        app.auto_scroll,
         app.log_scroll,
     );
+    // When manual-scrolling past the bottom, snap back to auto-scroll.
+    if !app.auto_scroll && app.log_scroll as u16 >= rendered_scroll && rendered_scroll > 0 {
+        app.auto_scroll = true;
+    }
 }
 
 fn draw_footer(f: &mut ratatui::Frame, area: Rect, app: &App) {
