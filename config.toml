@@ -70,16 +70,16 @@ proxy_id = "sv-proxy-1"
 gslt = ""
 
 # Server browser display name. Supports {players} and {max_players} placeholders.
-# hostname = "sv-proxy [{players}/{max_players}]"
+hostname = "sv-proxy [{players}/{max_players}]"
 
 # Map and gamemode shown in the server browser.
-# map = "gm_construct"
-# gamemode = "sandbox"
+map = "gm_construct"
+gamemode = "sandbox"
 
 # Override max players shown in server browser (defaults to proxy.max_players).
-# max_players = 128
+max_players = 128
 
-# Game version string reported to Steam. Must match the current GMod version
+# Game version string reported to Steam. Must match atleast the current GMod version
 # or the server will appear as outdated in the browser.
 # Find the correct value by running `version` in a vanilla GMod server console.
-# version = "2024.10.01"
+version = "2025.12.10"

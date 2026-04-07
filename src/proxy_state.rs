@@ -21,10 +21,34 @@ pub struct BackendServerInfo {
     pub password: Option<String>,
 }
 
+/// Minimum number of slots always reserved for bots on every game server.
+/// The proxy will never route players into these slots, even if fewer bots
+/// are actually present.  Adjust once real-world bot counts are known.
+const BOT_SLOT_RESERVE: i32 = 15;
+
 impl BackendServerInfo {
-    pub fn free_slots(&self) -> i32 {
-        self.max_players - self.player_count - self.bot_count
+    /// Effective slots reserved for bots: whichever is larger — the hard
+    /// minimum or the actual bot count reported by the server.
+    pub fn bot_reserve(&self) -> i32 {
+        self.bot_count.max(BOT_SLOT_RESERVE)
     }
+
+    /// Slots available for real players, never negative.
+    pub fn free_slots(&self) -> i32 {
+        (self.max_players - self.bot_reserve() - self.player_count).max(0)
+    }
+
+    /// Player-visible capacity (max minus the bot reserve).
+    pub fn effective_max(&self) -> i32 {
+        (self.max_players - self.bot_reserve()).max(0)
+    }
+}
+
+/// Another proxy instance in the network (used for rejection messages).
+#[derive(Debug, Clone)]
+pub struct OtherProxy {
+    pub proxy_id: String,
+    pub address: String,
 }
 
 /// Routing rule entry from the daemon.
@@ -43,6 +67,8 @@ pub struct ProxyState {
     routing_rules: ArcSwap<Vec<RoutingRuleEntry>>,
     default_server_id: ArcSwap<String>,
     offline_message: ArcSwap<String>,
+    /// Other proxies in the network (excluding self).
+    other_proxies: ArcSwap<Vec<OtherProxy>>,
     daemon_connected: AtomicBool,
     last_update_epoch_ms: AtomicU64,
 }
@@ -56,6 +82,7 @@ impl ProxyState {
             offline_message: ArcSwap::new(Arc::new(
                 "The server is currently offline. Please try again later.".to_string(),
             )),
+            other_proxies: ArcSwap::new(Arc::new(Vec::new())),
             daemon_connected: AtomicBool::new(false),
             last_update_epoch_ms: AtomicU64::new(0),
         }
@@ -97,6 +124,10 @@ impl ProxyState {
 
     pub fn routing_rules(&self) -> arc_swap::Guard<Arc<Vec<RoutingRuleEntry>>> {
         self.routing_rules.load()
+    }
+
+    pub fn other_proxies(&self) -> arc_swap::Guard<Arc<Vec<OtherProxy>>> {
+        self.other_proxies.load()
     }
 
     pub fn all_servers(&self) -> Vec<BackendServerInfo> {
@@ -165,6 +196,10 @@ impl ProxyState {
     pub fn set_routing_rules(&self, rules: Vec<RoutingRuleEntry>) {
         self.routing_rules.store(Arc::new(rules));
         self.touch_update();
+    }
+
+    pub fn set_other_proxies(&self, proxies: Vec<OtherProxy>) {
+        self.other_proxies.store(Arc::new(proxies));
     }
 
     pub fn set_daemon_connected(&self, connected: bool) {

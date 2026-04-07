@@ -29,8 +29,8 @@ use crate::steam_auth::SteamAuthHandle;
 const OFFLINE_CHALLENGE_TTL: Duration = Duration::from_secs(30);
 
 
-/// (server_challenge, client_challenge, issued_at)
-type PendingChallenges = Arc<DashMap<IpAddr, (i32, i32, Instant)>>;
+/// (server_challenge, client_challenge, issued_at, reject_message)
+type PendingChallenges = Arc<DashMap<IpAddr, (i32, i32, Instant, String)>>;
 
 pub struct Proxy {
     config: Arc<ArcSwap<Config>>,
@@ -124,7 +124,7 @@ impl Proxy {
         join_set.spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(60)).await;
-                pc.retain(|_, (_, _, issued_at)| issued_at.elapsed() < OFFLINE_CHALLENGE_TTL);
+                pc.retain(|_, (_, _, issued_at, _)| issued_at.elapsed() < OFFLINE_CHALLENGE_TTL);
                 let ttl = Duration::from_secs(config_for_cleanup.load().proxy.transfer_intent_ttl);
                 sessions_for_cleanup.expire_transfer_intents(ttl);
                 routing_for_cleanup.expire_triage();
@@ -283,22 +283,21 @@ impl Proxy {
                 }
                 // Only create a session for A2S_GETCHALLENGE (real handshake start).
                 Packet::Oob(OobType::A2sGetChallenge) => {}
-                // Offline-rejection two-step
+                // Rejection two-step: client echoes the challenge we issued,
+                // we reply with the stored reject message (offline / full / …).
                 Packet::Oob(OobType::C2sConnect) => {
                     if let Some(entry) = pending_challenges.get(&src_addr.ip()) {
-                        let (server_challenge, client_challenge, issued_at) = *entry;
+                        let (server_challenge, client_challenge, issued_at, ref msg) = *entry;
+                        let msg = msg.clone();
                         drop(entry);
                         if issued_at.elapsed() < OFFLINE_CHALLENGE_TTL {
                             if let Some(echoed) = extract_connect_challenge(data) {
                                 if echoed == server_challenge {
                                     pending_challenges.remove(&src_addr.ip());
-                                    let msg = state.offline_message();
                                     let reject =
                                         build_oob_reject_with_challenge(client_challenge, &msg);
                                     let _ = listener.send_to(&reject, src_addr).await;
-                                    info!("Sent offline reject popup to {}", src_addr);
-                                    metrics::counter!("connections_rejected_offline_total")
-                                        .increment(1);
+                                    info!("Sent reject popup to {}: {}", src_addr, msg);
                                 }
                             }
                         } else {
@@ -361,7 +360,8 @@ impl Proxy {
                 let server_challenge = (nanos as i32)
                     ^ (src_addr.port() as i32).wrapping_shl(16)
                     ^ client_challenge.wrapping_mul(0x5851F42D_u32 as i32);
-                pending_challenges.insert(src_addr.ip(), (server_challenge, client_challenge, Instant::now()));
+                let msg = state.offline_message().to_string();
+                pending_challenges.insert(src_addr.ip(), (server_challenge, client_challenge, Instant::now(), msg));
                 let server_steam_id = steam_auth.as_ref().map_or(0u64, |sa| sa.steam_id());
                 let challenge_pkt =
                     build_s2c_challenge(server_challenge, client_challenge, server_steam_id);
@@ -373,9 +373,33 @@ impl Proxy {
                 continue;
             };
 
+            // Reject when the proxy is full.
+            if sessions.active_count() as u32 >= cfg.proxy.max_players {
+                warn!(
+                    "Rejecting connection from {} — max_players ({}) reached",
+                    src_addr, cfg.proxy.max_players
+                );
+                let client_challenge = extract_getchallenge_client_challenge(data).unwrap_or(0);
+                let nanos = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .subsec_nanos();
+                let server_challenge = (nanos as i32)
+                    ^ (src_addr.port() as i32).wrapping_shl(16)
+                    ^ client_challenge.wrapping_mul(0x5851F42D_u32 as i32);
+                let msg = crate::rejection_messages::render_proxy_full(&state, &cfg.daemon.proxy_id);
+                pending_challenges.insert(src_addr.ip(), (server_challenge, client_challenge, Instant::now(), msg));
+                let server_steam_id = steam_auth.as_ref().map_or(0u64, |sa| sa.steam_id());
+                let challenge_pkt =
+                    build_s2c_challenge(server_challenge, client_challenge, server_steam_id);
+                let _ = listener.send_to(&challenge_pkt, src_addr).await;
+                metrics::counter!("connections_rejected_full_total").increment(1);
+                continue;
+            }
+
             Self::create_session(
                 id, &listener, &sessions, &routing, &daemon_client,
-                target, route_reason, src_addr, data, cfg.proxy.max_players,
+                target, route_reason, src_addr, data,
             ).await?;
         }
     }
@@ -540,18 +564,9 @@ impl Proxy {
         route_reason: Option<RouteReason>,
         src_addr: SocketAddr,
         data: &[u8],
-        max_players: u32,
     ) -> Result<()> {
         let backend_addr = target.address;
         let backend_name = target.server_id.clone();
-
-        if sessions.active_count() as u32 >= max_players {
-            warn!(
-                "Rejecting connection from {} — max_players ({}) reached",
-                src_addr, max_players
-            );
-            return Ok(());
-        }
 
         let backend_socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
         let local_port = backend_socket.local_addr()?.port();
@@ -648,3 +663,4 @@ impl Proxy {
         }
     }
 }
+

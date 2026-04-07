@@ -10,6 +10,7 @@ pub mod protocol;
 pub mod proxy;
 pub mod proxy_state;
 pub mod rate_limiter;
+pub mod rejection_messages;
 pub mod relay;
 pub mod routing;
 pub mod session;

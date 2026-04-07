@@ -471,7 +471,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -1200,10 +1200,12 @@ dependencies = [
 [[package]]
 name = "multi-server-common"
 version = "0.1.0"
-source = "git+https://github.com/SEBRP/multi-server-common.git?branch=main#df991e0d45dbda0f10415bfb299cbc322a9b0526"
+source = "git+https://github.com/SEBRP/multi-server-common.git?branch=main#fb7fc530fef6b4c9996ad7cdbbcb84b53b4bba0c"
 dependencies = [
  "anyhow",
  "chrono",
+ "metrics",
+ "metrics-exporter-prometheus",
  "ratatui",
  "serde",
  "toml",
@@ -1878,7 +1880,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -2207,7 +2209,7 @@ dependencies = [
  "getrandom 0.4.2",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

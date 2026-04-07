@@ -20,7 +20,7 @@ use tracing::{debug, info, warn};
 use crate::config::{Config, DaemonConfig};
 use crate::proto;
 use crate::protocol::build_channel_disconnect;
-use crate::proxy_state::{BackendServerInfo, ProxyState, RoutingRuleEntry};
+use crate::proxy_state::{BackendServerInfo, OtherProxy, ProxyState, RoutingRuleEntry};
 use crate::session::SessionStore;
 use crate::transfer::TransferEngine;
 
@@ -265,6 +265,7 @@ async fn connect_and_run(
     let register_resp = client
         .register_proxy(proto::RegisterProxyRequest {
             proxy_id: daemon_cfg.proxy_id.clone(),
+            proxy_address: daemon_cfg.public_address.clone(),
         })
         .await?
         .into_inner();
@@ -495,6 +496,14 @@ async fn handle_event(
             }
         }
 
+        proto::proxy_event::Event::ProxyList(update) => {
+            debug!(
+                "Daemon event: ProxyListUpdate ({} proxies)",
+                update.proxies.len()
+            );
+            apply_proxy_list(state, &update.proxies);
+        }
+
         proto::proxy_event::Event::TransferCmd(cmd) => {
             info!(
                 "Daemon event: TransferCommand {} → {}",
@@ -571,10 +580,23 @@ fn apply_full_config(state: &ProxyState, config: &proto::ProxyConfig) {
     let rule_count = rules.len();
     state.set_routing_rules(rules);
 
+    apply_proxy_list(state, &config.proxies);
+
     info!(
-        "Applied full config: {} servers, default='{}', {} routing rules",
-        server_count, config.default_server_id, rule_count
+        "Applied full config: {} servers, default='{}', {} routing rules, {} other proxies",
+        server_count, config.default_server_id, rule_count, config.proxies.len()
     );
+}
+
+fn apply_proxy_list(state: &ProxyState, proxies: &[proto::ProxyInfo]) {
+    let list: Vec<OtherProxy> = proxies
+        .iter()
+        .map(|p| OtherProxy {
+            proxy_id: p.proxy_id.clone(),
+            address: p.address.clone(),
+        })
+        .collect();
+    state.set_other_proxies(list);
 }
 
 fn parse_backend_server(server: &proto::BackendServer) -> Option<BackendServerInfo> {
@@ -611,6 +633,7 @@ fn event_type_label(event: &proto::ProxyEvent) -> &'static str {
         Some(proto::proxy_event::Event::FullConfig(_)) => "full_config",
         Some(proto::proxy_event::Event::TransferCmd(_)) => "transfer_cmd",
         Some(proto::proxy_event::Event::ServerRemoved(_)) => "server_removed",
+        Some(proto::proxy_event::Event::ProxyList(_)) => "proxy_list",
         None => "unknown",
     }
 }

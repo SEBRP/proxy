@@ -46,6 +46,16 @@ impl TransferEngine {
             .get_server(target_server_name)
             .context("Target server not found")?;
 
+        if target_server.free_slots() <= 0 {
+            anyhow::bail!(
+                "Transfer rejected — target server '{}' is full ({}/{} players, {} bot slots reserved)",
+                target_server_name,
+                target_server.player_count,
+                target_server.effective_max(),
+                target_server.bot_reserve(),
+            );
+        }
+
         let new_backend_name = target_server.server_id.clone();
 
         info!(
