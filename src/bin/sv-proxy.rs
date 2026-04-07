@@ -28,12 +28,14 @@ async fn main() -> Result<()> {
 
     let log_buffer = LogBuffer::new();
 
-    // Load config early so we can read log_dir before tracing init.
     let config = Config::load(&config_path)?;
-    let log_dir = config.proxy.log_dir.clone();
 
     let is_tty = std::io::stdout().is_terminal();
-    tracing_init::init_tracing(is_tty, &log_buffer, log_dir.as_deref());
+    tracing_init::init_tracing(
+        is_tty,
+        &log_buffer,
+        std::path::Path::new("/var/sv-proxy/logs"),
+    );
     info!("Loaded config from {:?}", config_path);
 
     if let Some(addr) = config.proxy.metrics_bind {

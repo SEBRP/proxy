@@ -33,10 +33,6 @@ pub struct ProxyConfig {
     /// HTTP port for Prometheus /metrics endpoint. Disabled when omitted.
     #[serde(default)]
     pub metrics_bind: Option<SocketAddr>,
-    /// Directory for daily log files (`YYYY/MM/DD.log`). Disabled when omitted.
-    /// In Docker this is typically mounted as a volume at `/logs`.
-    #[serde(default)]
-    pub log_dir: Option<String>,
     /// Message shown to clients who try to connect when all backends are offline.
     /// Displayed as a popup dialog in GMod. Overridden by the daemon-provided
     /// offline_message once connected.
