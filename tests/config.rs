@@ -10,6 +10,7 @@ fn parse_example_config() {
         [daemon]
         address = "127.0.0.1:50052"
         proxy_id = "test-proxy"
+        public_address = "1.2.3.4:27015"
     "#;
 
     let config = Config::parse(toml_str).unwrap();
@@ -41,6 +42,7 @@ fn hot_reload_swaps_config() {
         [daemon]
         address = "127.0.0.1:50052"
         proxy_id = "test-proxy"
+        public_address = "1.2.3.4:27015"
     "#;
     std::fs::write(&path, v1).unwrap();
 
@@ -68,6 +70,7 @@ fn hot_reload_keeps_old_on_error() {
         [daemon]
         address = "127.0.0.1:50052"
         proxy_id = "test-proxy"
+        public_address = "1.2.3.4:27015"
     "#;
     std::fs::write(&path, valid).unwrap();
 

@@ -73,6 +73,7 @@ session_timeout = 5
 [daemon]
 address = "127.0.0.1:50052"
 proxy_id = "test-proxy"
+public_address = "127.0.0.1:{proxy_port}"
 "#
     )
 }
@@ -88,6 +89,7 @@ session_timeout = 60
 [daemon]
 address = "127.0.0.1:50052"
 proxy_id = "test-proxy"
+public_address = "127.0.0.1:{proxy_port}"
 "#
     )
 }
@@ -104,6 +106,7 @@ rate_limit_per_ip = {rate_limit}
 [daemon]
 address = "127.0.0.1:50052"
 proxy_id = "test-proxy"
+public_address = "127.0.0.1:{proxy_port}"
 "#
     )
 }
