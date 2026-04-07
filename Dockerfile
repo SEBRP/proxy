@@ -71,7 +71,7 @@ RUN ldconfig && \
     ln -s /usr/local/lib/steamclient.so /home/appuser/.steam/sdk64/steamclient.so && \
     chown -R appuser:appuser /home/appuser && \
     echo "4000" > /app/steam_appid.txt && \
-    mkdir -p /logs /app/certs && chown appuser:appuser /logs /app/certs
+    mkdir -p /var/sv-proxy/logs /app/certs && chown -R appuser:appuser /var/sv-proxy /app/certs
 
 # Default config — override at runtime by mounting /app/config.toml
 COPY config.toml /app/config.toml
@@ -79,7 +79,7 @@ COPY config.toml /app/config.toml
 USER appuser
 
 EXPOSE 27015/udp
-VOLUME ["/logs"]
+VOLUME ["/var/sv-proxy/logs"]
 
 # ──────────────────────────────────────────────────────────────────────────
 # IMPORTANT: Run with --network host in production!

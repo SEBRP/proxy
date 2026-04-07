@@ -32,11 +32,7 @@ transfer_intent_ttl = 15
 
 # HTTP address for Prometheus /metrics endpoint.
 # Omit or comment out to disable metrics export.
-# metrics_bind = "0.0.0.0:9100"
-
-# Directory for daily log files (YYYY/MM/DD.log).
-# Logs are written on a dedicated thread so proxy performance isn't affected.
-log_dir = "logs"
+metrics_bind = "0.0.0.0:9100"
 
 # =============================================================================
 # Daemon connection
@@ -52,11 +48,11 @@ proxy_id = "sv-proxy-1"
 
 # TLS configuration for mTLS with the daemon.
 # Omit the entire [daemon.tls] section to connect without TLS (e.g. local Docker networks).
-# [daemon.tls]
-# ca_cert = "certs/ca.crt"
-# cert = "certs/proxy.crt"
-# key = "certs/proxy.key"
-# server_name = "daemon"
+[daemon.tls]
+ca_cert = "certs/ca.crt"
+cert = "certs/proxy.crt"
+key = "certs/proxy.key"
+server_name = "daemon"
 
 # =============================================================================
 # Steam authentication
@@ -70,7 +66,7 @@ proxy_id = "sv-proxy-1"
 gslt = ""
 
 # Server browser display name. Supports {players} and {max_players} placeholders.
-hostname = "sv-proxy [{players}/{max_players}]"
+hostname = "Proxy [{players}/{max_players}]"
 
 # Map and gamemode shown in the server browser.
 map = "gm_construct"
