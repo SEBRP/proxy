@@ -15,7 +15,6 @@ A transparent UDP proxy for the Source Engine (Garry's Mod) that enables seamles
 - [Transfer Speed](#transfer-speed)
 - [Features](#features)
 - [Remaining Risks](#remaining-risks)
-- [Configuration](#configuration)
 - [Deployment](#deployment)
 - [Building](#building)
 - [Metrics](#metrics)
@@ -178,8 +177,6 @@ sequenceDiagram
 
 The transfer uses `retry`, which triggers a full disconnect/reconnect cycle. The client performs a fresh OOB handshake and signon sequence with the new backend. Workshop addons are cached from the first connection (0s), but Lua files are re-sent in full. The dominant cost is the Lua transfer phase.
 
-See [FAST_TRANSFER.md](../_old/FAST_TRANSFER.md) for a detailed analysis of connection phases and optimization strategies (gluapack, sv_minrate, workshop consolidation, etc.).
-
 ---
 
 ## Features
@@ -211,36 +208,6 @@ See [FAST_TRANSFER.md](../_old/FAST_TRANSFER.md) for a detailed analysis of conn
 | **Transfer not yet tested e2e** | High | The retry-based transfer flow is implemented but not yet observed with real players. |
 | **Client IP masking** | Low | The proxy reports real client IPs to the daemon, which forwards them to game servers. |
 | **Added latency** | Low--Medium | One extra userspace hop per direction (two syscalls). Small on same-host/Docker deployments. |
-
----
-
-## Configuration
-
-Configuration is in `config.toml` (searched in the working directory by default). The proxy connects to the connector daemon via gRPC and receives server list, routing rules, health status, and transfer commands dynamically.
-
-```toml
-[proxy]
-bind = "0.0.0.0:27015"
-max_players = 128
-session_timeout = 60
-relay_workers = 2
-rate_limit_per_ip = 3
-transfer_intent_ttl = 15
-
-[daemon]
-address = "grpc-daemon:50052"
-proxy_id = "sv-proxy-1"
-
-# Optional mTLS (omit for plaintext on trusted networks)
-# [daemon.tls]
-# ca_cert = "certs/ca.crt"
-# cert = "certs/proxy.crt"
-# key = "certs/proxy.key"
-# server_name = "daemon"
-```
-
-- The `proxy_id` must match the CN of the proxy's client certificate (when using mTLS).
-- The daemon provides `default_server` and `offline_message` via the `RegisterProxy` response.
 
 ---
 

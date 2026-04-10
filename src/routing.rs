@@ -40,13 +40,22 @@ impl std::fmt::Display for RouteReason {
     }
 }
 
+/// Why a connection was rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectReason {
+    /// No backend servers are known / all offline.
+    NoServers,
+    /// Servers exist but all are at capacity.
+    AllFull,
+}
+
 /// Result of `resolve_backend()`.
 #[derive(Debug, Clone)]
 pub enum ResolveResult {
     /// Route to this specific backend, with the reason why.
     Server(BackendServerInfo, RouteReason),
-    /// No backend available — all servers offline or full.
-    Reject,
+    /// No backend available.
+    Reject(RejectReason),
 }
 
 /// Temporary mapping from client IP → SteamID + metadata, stored when
@@ -209,9 +218,14 @@ pub fn resolve_backend(
         return ResolveResult::Server(server, RouteReason::Fallback);
     }
 
-    // 6. Reject
+    // 6. Reject — distinguish "no servers known" from "all full"
+    let reason = if state.has_servers() {
+        RejectReason::AllFull
+    } else {
+        RejectReason::NoServers
+    };
     metrics::counter!("routing_decisions_total", "method" => "reject").increment(1);
-    ResolveResult::Reject
+    ResolveResult::Reject(reason)
 }
 
 /// Check if there's a routing rule for this SteamID and return the target server.

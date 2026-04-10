@@ -256,11 +256,10 @@ pub fn inject_connect_password(packet: &[u8], new_password: &str) -> Option<Vec<
 /// OOB header).
 ///
 /// Layout after the 4 fixed i32 fields (CONNECT_STRINGS_OFFSET = 16):
-///   name\0  password\0  game_version\0  auth_ticket_len(u32 LE)  auth_ticket…
+///   name\0  password\0  game_version\0  auth_ticket_len(u16 LE)  auth_ticket…
 ///
-/// The auth ticket starts with a GC token length (u32 LE) followed by the
-/// GC token itself.  Within the GC token the SteamID64 sits at offset 4
-/// (after a 4-byte token header).
+/// The auth ticket starts directly with the SteamID64 (u64 LE) at offset 0,
+/// followed by session data.
 ///
 /// Returns `None` on any parse failure — callers should route to the default
 /// server when extraction fails.

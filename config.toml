@@ -45,6 +45,9 @@ metrics_bind = "0.0.0.0:9100"
 address = "grpc-daemon:50052"
 # Unique identifier for this proxy instance (must match the proxy client cert CN)
 proxy_id = "sv-proxy-1"
+# Public address (ip:port) that players use to connect to this proxy.
+# Sent to the daemon so other proxies can reference it in rejection messages.
+public_address = "0.0.0.0:27015"
 
 # TLS configuration for mTLS with the daemon.
 # Omit the entire [daemon.tls] section to connect without TLS (e.g. local Docker networks).

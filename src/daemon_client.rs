@@ -151,7 +151,7 @@ impl DaemonClientHandle {
 pub fn spawn_daemon_client(
     config: Arc<ArcSwap<Config>>,
     state: Arc<ProxyState>,
-    mut sessions: SessionStore,
+    sessions: SessionStore,
     listener: Arc<UdpSocket>,
 ) -> DaemonClientHandle {
     let (report_tx, report_rx) = tokio::sync::mpsc::unbounded_channel();

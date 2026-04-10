@@ -98,7 +98,7 @@ pub struct KickPopup {
 /// A row in the IP→SteamID mappings panel.
 #[derive(Debug, Clone)]
 pub struct MappingRow {
-    pub ip: String,
+    pub ip: IpAddr,
     pub steam_id_64: u64,
     pub age: Duration,
     pub kind: MappingKind,
@@ -223,7 +223,7 @@ impl App {
         for p in &self.players {
             if p.steam_id_64 != 0 {
                 self.mappings.push(MappingRow {
-                    ip: p.client_addr.ip().to_string(),
+                    ip: p.client_addr.ip(),
                     steam_id_64: p.steam_id_64,
                     age: Duration::from_secs(p.connected_secs),
                     kind: MappingKind::Session,
@@ -236,13 +236,13 @@ impl App {
                 .mappings
                 .iter()
                 .filter(|m| m.kind == MappingKind::Session)
-                .map(|m| m.ip.parse::<IpAddr>().unwrap())
+                .map(|m| m.ip)
                 .collect();
             for (ip, steam_id, age) in routing.triage_snapshot() {
                 // Skip triage entries that already have an active session row.
                 if !session_ips.contains(&ip) {
                     self.mappings.push(MappingRow {
-                        ip: ip.to_string(),
+                        ip,
                         steam_id_64: steam_id,
                         age,
                         kind: MappingKind::Triage,

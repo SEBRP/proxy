@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
+use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
@@ -131,11 +132,13 @@ pub struct SessionStore {
     transfer_intents: Arc<DashMap<std::net::IpAddr, TransferIntent>>,
     /// Optional routing state — if set, `remove()` automatically cleans up
     /// the permanent SteamID mapping for the removed session.
-    routing: Option<RoutingState>,
+    /// Shared across all clones via ArcSwap so it can be set after cloning.
+    routing: Arc<ArcSwap<Option<RoutingState>>>,
     /// Optional sender for disconnect reports.  When set, `remove()` and
     /// `expire_inactive()` send the SteamID64 of every removed session so
     /// the daemon client can report disconnects.
-    disconnect_tx: Option<Arc<mpsc::UnboundedSender<u64>>>,
+    /// Shared across all clones via ArcSwap so it can be set after cloning.
+    disconnect_tx: Arc<ArcSwap<Option<Arc<mpsc::UnboundedSender<u64>>>>>,
 }
 
 impl SessionStore {
@@ -143,25 +146,28 @@ impl SessionStore {
         Self {
             inner: Arc::new(DashMap::new()),
             transfer_intents: Arc::new(DashMap::new()),
-            routing: None,
-            disconnect_tx: None,
+            routing: Arc::new(ArcSwap::new(Arc::new(None))),
+            disconnect_tx: Arc::new(ArcSwap::new(Arc::new(None))),
         }
     }
 
     /// Attach routing state so `remove()` can clean up SteamID mappings.
-    pub fn set_routing(&mut self, routing: RoutingState) {
-        self.routing = Some(routing);
+    /// Visible to all clones immediately.
+    pub fn set_routing(&self, routing: RoutingState) {
+        self.routing.store(Arc::new(Some(routing)));
     }
 
     /// Access the routing state (if attached) for TUI display.
-    pub fn routing(&self) -> Option<&RoutingState> {
-        self.routing.as_ref()
+    pub fn routing(&self) -> Option<RoutingState> {
+        let guard = self.routing.load();
+        (**guard).clone()
     }
 
     /// Attach a disconnect report sender.  When a session is removed,
     /// its SteamID64 (if non-zero) is sent through this channel.
-    pub fn set_disconnect_tx(&mut self, tx: mpsc::UnboundedSender<u64>) {
-        self.disconnect_tx = Some(Arc::new(tx));
+    /// Visible to all clones immediately.
+    pub fn set_disconnect_tx(&self, tx: mpsc::UnboundedSender<u64>) {
+        self.disconnect_tx.store(Arc::new(Some(Arc::new(tx))));
     }
 
     pub fn insert(&self, session: Session) -> bool {
@@ -325,7 +331,7 @@ impl SessionStore {
             metrics::histogram!("session_duration_seconds").record(duration);
             self.update_gauges();
             // Clean up permanent SteamID routing mapping.
-            if let Some(ref routing) = self.routing {
+            if let Some(ref routing) = **self.routing.load() {
                 routing.remove_steam_id(client_addr);
             }
             // Report disconnect to daemon.
@@ -494,7 +500,7 @@ impl SessionStore {
 
     /// Send a disconnect report for a removed session (if the SteamID is known).
     fn report_disconnect(&self, session: &Session) {
-        if let Some(ref tx) = self.disconnect_tx {
+        if let Some(ref tx) = **self.disconnect_tx.load() {
             let steam_id = session.channel.steam_id_64.load(Ordering::Acquire);
             if steam_id != 0 {
                 let _ = tx.send(steam_id);
