@@ -1,26 +1,33 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::Ordering;
 
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 
+use crate::daemon_client::DaemonClientHandle;
 use crate::protocol::{
-    MAX_PACKET_SIZE, Packet, build_channel_disconnect, classify, describe_packet,
-    hex_prefix, read_channel_challenge, read_seq, sniff_disconnect, write_seq,
+    MAX_PACKET_SIZE, Packet, build_channel_disconnect, build_retry_command, classify,
+    describe_packet, hex_prefix, read_channel_challenge, read_seq, sniff_disconnect, write_seq,
 };
-use crate::session::SessionStore;
+use crate::routing::RoutingState;
+use crate::session::{ChannelState, SessionStore};
 
-/// Spawn a backend→client relay task.
+/// How many copies of the redirect retry packet to send (UDP loss tolerance).
+const REDIRECT_RETRY_COPIES: u32 = 3;
+const REDIRECT_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Spawn a backend->client relay task.
 pub fn spawn_backend_relay(
     backend_socket: Arc<UdpSocket>,
     listener: Arc<UdpSocket>,
     client_addr: SocketAddr,
     expected_backend: SocketAddr,
+    backend_name: String,
     sessions: SessionStore,
-    last_backend_seq: Arc<AtomicU32>,
-    channel_challenge: Arc<AtomicU32>,
-    pending_retry: Arc<AtomicBool>,
+    channel: ChannelState,
+    routing: RoutingState,
+    daemon_client: Option<DaemonClientHandle>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         tracing::debug!(
@@ -48,12 +55,12 @@ pub fn spawn_backend_relay(
 
                         // Log OOB handshake packets from backend
                         if matches!(classify(pkt), Packet::Oob(_) | Packet::OobUnknown(_)) {
-                            tracing::debug!("Backend → {}: {}", client_addr, describe_packet(pkt),);
+                            tracing::debug!("Backend -> {}: {}", client_addr, describe_packet(pkt),);
                         }
 
                         if sniff_disconnect(pkt) {
                             tracing::info!(
-                                "Backend sent disconnect to {} — pkt: {} | hex: [{}] | after {} backend pkts",
+                                "Backend sent disconnect to {} -- pkt: {} | hex: [{}] | after {} backend pkts",
                                 client_addr,
                                 describe_packet(pkt),
                                 hex_prefix(pkt, 16),
@@ -69,13 +76,13 @@ pub fn spawn_backend_relay(
 
                         if matches!(classify(pkt), Packet::Channel) {
                             let raw_seq = read_seq(pkt);
-                            last_backend_seq.store(raw_seq, Ordering::Release);
+                            channel.last_backend_seq.store(raw_seq, Ordering::Release);
 
                             // Capture the netchannel challenge from the
                             // first packet that carries one.
-                            if channel_challenge.load(Ordering::Relaxed) == 0 {
+                            if channel.channel_challenge.load(Ordering::Relaxed) == 0 {
                                 if let Some(chal) = read_channel_challenge(pkt) {
-                                    if channel_challenge.compare_exchange(
+                                    if channel.channel_challenge.compare_exchange(
                                         0, chal,
                                         Ordering::Release,
                                         Ordering::Relaxed,
@@ -84,14 +91,78 @@ pub fn spawn_backend_relay(
                                             "Captured channel challenge 0x{:08X} for {} (from backend {})",
                                             chal, client_addr, expected_backend,
                                         );
+
+                                        // Check if this client needs a redirect (routing mismatch).
+                                        if channel.needs_redirect.load(Ordering::Acquire) {
+                                            let target = channel.redirect_target.lock().unwrap().take();
+                                            channel.needs_redirect.store(false, Ordering::Release);
+                                            if let Some(target_name) = target {
+                                                tracing::info!(
+                                                    "Redirect triggered for {} -> {} (challenge captured)",
+                                                    client_addr, target_name
+                                                );
+                                                sessions.set_transfer_intent(
+                                                    client_addr.ip(),
+                                                    target_name.clone(),
+                                                );
+                                                let client_seq = channel.last_client_seq.load(Ordering::Acquire);
+                                                let retry_seq = raw_seq.wrapping_add(1);
+                                                let retry_pkt = build_retry_command(retry_seq, client_seq, chal);
+                                                sessions.set_pending_retry(&client_addr, true);
+                                                for i in 0..REDIRECT_RETRY_COPIES {
+                                                    let _ = listener.send_to(&retry_pkt, client_addr).await;
+                                                    if i + 1 < REDIRECT_RETRY_COPIES {
+                                                        tokio::time::sleep(REDIRECT_RETRY_INTERVAL).await;
+                                                    }
+                                                }
+                                                metrics::counter!("triage_redirects_total", "target" => target_name)
+                                                    .increment(1);
+                                            }
+                                        }
                                     }
                                 }
                             }
 
-                            // Post-injection fixup: Backend→Client SEQ must
+                            // Report client connect to the daemon once we see
+                            // the first channel packet and have a SteamID.
+                            // Decoupled from challenge capture — the challenge
+                            // flag may not be present on early packets.
+                            if !channel.connect_reported.load(Ordering::Acquire) {
+                                let sid = channel.steam_id_64.load(Ordering::Acquire);
+                                if sid != 0 && channel.connect_reported.compare_exchange(
+                                    false, true,
+                                    Ordering::Release,
+                                    Ordering::Relaxed,
+                                ).is_ok() {
+                                    let c2p = sessions
+                                        .get_session(&client_addr)
+                                        .map(|s| s.connected_at.elapsed().as_secs_f64());
+                                    if let Some(secs) = c2p {
+                                        metrics::histogram!("connect_to_play_seconds").record(secs);
+                                    }
+
+                                    tracing::info!(
+                                        "Client {} connected: SteamID {} → {} (reporting to daemon)",
+                                        client_addr, sid, backend_name,
+                                    );
+                                    routing.insert_steam_id(client_addr, sid);
+                                    routing.remove_triage(&client_addr.ip());
+
+                                    if let Some(ref dc) = daemon_client {
+                                        dc.report_client_connect(
+                                            &sid.to_string(),
+                                            &client_addr.ip().to_string(),
+                                            client_addr.port() as u32,
+                                            &backend_name,
+                                        );
+                                    }
+                                }
+                            }
+
+                            // Post-injection fixup: Backend->Client SEQ must
                             // be incremented by 1 to maintain continuity with
                             // the injected retry packet.
-                            if pending_retry.load(Ordering::Acquire) {
+                            if channel.pending_retry.load(Ordering::Acquire) {
                                 let seq = read_seq(pkt);
                                 write_seq(pkt, seq.wrapping_add(1));
                             }
@@ -123,8 +194,8 @@ pub fn spawn_backend_relay(
 
             // Error exit: relay died unexpectedly.
             if !clean_exit && sessions.contains(&client_addr) {
-                let out_seq = last_backend_seq.load(Ordering::Relaxed).wrapping_add(1);
-                let chal = channel_challenge.load(Ordering::Relaxed);
+                let out_seq = channel.last_backend_seq.load(Ordering::Relaxed).wrapping_add(1);
+                let chal = channel.channel_challenge.load(Ordering::Relaxed);
                 let reason = "Connection to backend lost";
                 let client_pkt = build_channel_disconnect(out_seq, 0, reason, chal);
                 let backend_pkt = build_channel_disconnect(out_seq, 0, reason, chal);
@@ -149,8 +220,8 @@ pub fn spawn_backend_relay(
             tracing::error!("Relay task for {} panicked: {}", client_addr, msg);
             metrics::counter!("relay_panics_total").increment(1);
             if sessions.contains(&client_addr) {
-                let out_seq = last_backend_seq.load(Ordering::Relaxed).wrapping_add(1);
-                let chal = channel_challenge.load(Ordering::Relaxed);
+                let out_seq = channel.last_backend_seq.load(Ordering::Relaxed).wrapping_add(1);
+                let chal = channel.channel_challenge.load(Ordering::Relaxed);
                 let reason = "Internal proxy error";
                 let client_pkt = build_channel_disconnect(out_seq, 0, reason, chal);
                 let backend_pkt = build_channel_disconnect(out_seq, 0, reason, chal);

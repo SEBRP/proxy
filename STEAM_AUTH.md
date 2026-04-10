@@ -1,10 +1,9 @@
-# Server Transfer via Client Retry
+# Transfer via Client Retry
 
-When transferring a player from one backend game-server to another, the proxy
-triggers a clean client reconnect using the `retry` console command. Since
-`retry` is **not** on GMod's [Blocked ConCommands](https://wiki.facepunch.com/gmod/Blocked_ConCommands)
-list, the client performs a full disconnect → reconnect cycle against the proxy,
-generating a fresh Steam auth ticket in the process.
+The proxy transfers players between backends by injecting `retry` — a clean
+client reconnect that generates a fresh Steam auth ticket. Since `retry` is
+**not** on GMod's [Blocked ConCommands](https://wiki.facepunch.com/gmod/Blocked_ConCommands)
+list, the client performs a full disconnect → reconnect cycle against the proxy.
 
 ## How It Works
 

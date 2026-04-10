@@ -1,3 +1,5 @@
+use tracing::{debug, warn};
+
 use super::types::*;
 
 // ── Packet classification ───────────────────────────────────────────
@@ -246,6 +248,130 @@ pub fn inject_connect_password(packet: &[u8], new_password: &str) -> Option<Vec<
     out.push(OobType::C2sConnect as u8);
     out.extend_from_slice(&new_payload);
     Some(out)
+}
+
+// ── SteamID extraction ──────────────────────────────────────────────
+
+/// Extract the SteamID64 from a C2S_CONNECT **payload** (without the 5-byte
+/// OOB header).
+///
+/// Layout after the 4 fixed i32 fields (CONNECT_STRINGS_OFFSET = 16):
+///   name\0  password\0  game_version\0  auth_ticket_len(u16 LE)  auth_ticket…
+///
+/// The auth ticket starts directly with the SteamID64 (u64 LE) at offset 0,
+/// followed by session data.
+///
+/// Returns `None` on any parse failure — callers should route to the default
+/// server when extraction fails.
+pub fn extract_steam_id_64(payload: &[u8]) -> Option<u64> {
+    if payload.len() <= CONNECT_STRINGS_OFFSET {
+        debug!(
+            "SteamID extraction failed: payload too short ({} bytes, need > {})",
+            payload.len(),
+            CONNECT_STRINGS_OFFSET
+        );
+        return None;
+    }
+    let strings = &payload[CONNECT_STRINGS_OFFSET..];
+
+    debug!(
+        "SteamID extraction: payload {} bytes, strings region {} bytes, first 64 bytes: {:02x?}",
+        payload.len(),
+        strings.len(),
+        &strings[..strings.len().min(64)],
+    );
+
+    // Skip name\0
+    let Some(name_end) = strings.iter().position(|&b| b == 0) else {
+        debug!("SteamID extraction failed: no NUL terminator for name");
+        return None;
+    };
+    let name = String::from_utf8_lossy(&strings[..name_end]);
+    let after_name = name_end + 1;
+
+    // Skip password\0
+    let Some(pw_bytes) = strings.get(after_name..) else {
+        debug!("SteamID extraction failed: no bytes after name");
+        return None;
+    };
+    let Some(pw_end) = pw_bytes.iter().position(|&b| b == 0) else {
+        debug!("SteamID extraction failed: no NUL terminator for password");
+        return None;
+    };
+    let after_pw = after_name + pw_end + 1;
+
+    // Skip game_version\0  (e.g. "24.12.10\0")
+    let Some(ver_bytes) = strings.get(after_pw..) else {
+        debug!("SteamID extraction failed: no bytes after password");
+        return None;
+    };
+    let Some(ver_end) = ver_bytes.iter().position(|&b| b == 0) else {
+        debug!("SteamID extraction failed: no NUL terminator for game_version");
+        return None;
+    };
+    let game_version = String::from_utf8_lossy(&ver_bytes[..ver_end]);
+    let after_ver = after_pw + ver_end + 1;
+
+    debug!(
+        "C2S_CONNECT strings: name={:?}, game_version={:?}, ticket starts at offset {}",
+        name, game_version, CONNECT_STRINGS_OFFSET + after_ver,
+    );
+
+    // auth_ticket_len (u16 LE) — Source engine writes this as a short
+    // in CBaseClient::SendConnectPacket.
+    let ticket_start = CONNECT_STRINGS_OFFSET + after_ver;
+    if ticket_start + 2 > payload.len() {
+        debug!(
+            "SteamID extraction failed: no room for auth_ticket_len at offset {} (payload {} bytes)",
+            ticket_start,
+            payload.len()
+        );
+        return None;
+    }
+    let ticket_len =
+        u16::from_le_bytes(payload[ticket_start..ticket_start + 2].try_into().ok()?) as usize;
+    let ticket_data_start = ticket_start + 2;
+    if ticket_data_start + ticket_len > payload.len() || ticket_len < 12 {
+        debug!(
+            "SteamID extraction failed: auth ticket invalid (ticket_len={}, available={}, need >= 12)",
+            ticket_len,
+            payload.len().saturating_sub(ticket_data_start)
+        );
+        return None;
+    }
+    let ticket = &payload[ticket_data_start..ticket_data_start + ticket_len];
+
+    // The auth ticket in C2S_CONNECT starts directly with the SteamID64
+    // at offset 0 (u64 LE), followed by session data.
+    if ticket.len() < 8 {
+        debug!(
+            "SteamID extraction failed: ticket too short ({} bytes, need >= 8)",
+            ticket.len()
+        );
+        return None;
+    }
+    let steam_id = u64::from_le_bytes(ticket[..8].try_into().ok()?);
+
+    // Sanity: valid Steam IDs for individual accounts start with 0x0110000100000000.
+    // Universe(8) = 1, Type(4) = 1, Instance(20) = 1, AccountID(32).
+    if steam_id == 0 {
+        warn!("SteamID extraction returned 0 — auth ticket may be malformed");
+        return None;
+    }
+
+    debug!(
+        "SteamID extraction OK: {} (name={:?}, version={:?}, ticket_len={})",
+        steam_id, name, game_version, ticket_len
+    );
+
+    Some(steam_id)
+}
+
+/// Same as `extract_steam_id_64` but operates on a full C2S_CONNECT packet
+/// (with OOB header).
+pub fn extract_steam_id_64_from_packet(data: &[u8]) -> Option<u64> {
+    let payload = extract_connect_payload(data)?;
+    extract_steam_id_64(&payload)
 }
 
 // ── Logging helpers ─────────────────────────────────────────────────

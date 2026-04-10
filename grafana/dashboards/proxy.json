@@ -1,0 +1,779 @@
+{
+  "__inputs": [
+    {
+      "name": "DS_PROMETHEUS",
+      "label": "Prometheus",
+      "description": "Prometheus data source for sv-proxy metrics",
+      "type": "datasource",
+      "pluginId": "prometheus",
+      "pluginName": "Prometheus"
+    }
+  ],
+  "__requires": [
+    { "type": "grafana", "id": "grafana", "name": "Grafana", "version": "10.0.0" },
+    { "type": "datasource", "id": "prometheus", "name": "Prometheus" },
+    { "type": "panel", "id": "timeseries", "name": "Time series" },
+    { "type": "panel", "id": "stat", "name": "Stat" },
+    { "type": "panel", "id": "gauge", "name": "Gauge" },
+    { "type": "panel", "id": "heatmap", "name": "Heatmap" },
+    { "type": "panel", "id": "table", "name": "Table" },
+    { "type": "panel", "id": "barchart", "name": "Bar chart" }
+  ],
+  "id": null,
+  "uid": "sv-proxy-overview",
+  "title": "sv-proxy Overview",
+  "description": "Comprehensive dashboard for the sv-proxy Source Engine UDP proxy",
+  "tags": ["sv-proxy", "gmod", "source-engine", "proxy"],
+  "timezone": "browser",
+  "editable": true,
+  "graphTooltip": 1,
+  "refresh": "10s",
+  "schemaVersion": 39,
+  "fiscalYearStartMonth": 0,
+  "time": { "from": "now-1h", "to": "now" },
+  "templating": {
+    "list": [
+      {
+        "name": "datasource",
+        "type": "datasource",
+        "query": "prometheus",
+        "current": {},
+        "hide": 0
+      },
+      {
+        "name": "instance",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "${datasource}" },
+        "query": "label_values(sessions_active{job=\"sv-proxy\"}, instance)",
+        "refresh": 2,
+        "includeAll": true,
+        "multi": true,
+        "current": { "text": "All", "value": "$__all" }
+      },
+      {
+        "name": "server",
+        "type": "query",
+        "datasource": { "type": "prometheus", "uid": "${datasource}" },
+        "query": "label_values(sessions_created_total, server)",
+        "refresh": 2,
+        "includeAll": true,
+        "multi": true,
+        "current": { "text": "All", "value": "$__all" }
+      }
+    ]
+  },
+  "annotations": {
+    "list": [
+      {
+        "name": "Config Reloads",
+        "datasource": { "type": "prometheus", "uid": "${datasource}" },
+        "expr": "increase(config_reloads_total[1m]) > 0",
+        "titleFormat": "Config Reload ({{result}})",
+        "enable": true,
+        "iconColor": "orange"
+      }
+    ]
+  },
+  "panels": [
+    {
+      "title": "Overview",
+      "type": "row",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 },
+      "collapsed": false
+    },
+    {
+      "title": "Active Sessions",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 4, "w": 4, "x": 0, "y": 1 },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 50 },
+              { "color": "red", "value": 100 }
+            ]
+          },
+          "color": { "mode": "thresholds" }
+        }
+      },
+      "options": { "graphMode": "area", "colorMode": "background", "textMode": "auto" },
+      "targets": [
+        { "expr": "sessions_active{instance=~\"$instance\"}", "legendFormat": "Active" }
+      ]
+    },
+    {
+      "title": "Daemon Status",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 4, "w": 4, "x": 4, "y": 1 },
+      "fieldConfig": {
+        "defaults": {
+          "mappings": [
+            { "type": "value", "options": { "0": { "text": "OFFLINE", "color": "red" }, "1": { "text": "CONNECTED", "color": "green" } } }
+          ],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "green", "value": 1 }
+            ]
+          },
+          "color": { "mode": "thresholds" }
+        }
+      },
+      "options": { "graphMode": "none", "colorMode": "background", "textMode": "auto" },
+      "targets": [
+        { "expr": "daemon_connected{instance=~\"$instance\"}", "legendFormat": "Daemon" }
+      ]
+    },
+    {
+      "title": "Daemon Cache Age",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 4, "w": 4, "x": 8, "y": 1 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 30 },
+              { "color": "red", "value": 120 }
+            ]
+          },
+          "color": { "mode": "thresholds" }
+        }
+      },
+      "options": { "graphMode": "area", "colorMode": "background", "textMode": "auto" },
+      "targets": [
+        { "expr": "daemon_cache_age_seconds{instance=~\"$instance\"}", "legendFormat": "Cache Age" }
+      ]
+    },
+    {
+      "title": "Uptime",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 4, "w": 4, "x": 12, "y": 1 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "color": { "mode": "fixed", "fixedColor": "blue" }
+        }
+      },
+      "options": { "graphMode": "none", "colorMode": "background", "textMode": "auto" },
+      "targets": [
+        { "expr": "time() - process_start_time_seconds{instance=~\"$instance\"}", "legendFormat": "Uptime" }
+      ]
+    },
+    {
+      "title": "Connections / sec",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 4, "w": 4, "x": 16, "y": 1 },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "decimals": 1,
+          "color": { "mode": "fixed", "fixedColor": "purple" }
+        }
+      },
+      "options": { "graphMode": "area", "colorMode": "background", "textMode": "auto" },
+      "targets": [
+        { "expr": "sum(rate(sessions_created_total{instance=~\"$instance\"}[5m]))", "legendFormat": "Conn/s" }
+      ]
+    },
+    {
+      "title": "Rate Limited / min",
+      "type": "stat",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 4, "w": 4, "x": 20, "y": 1 },
+      "fieldConfig": {
+        "defaults": {
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 5 },
+              { "color": "red", "value": 20 }
+            ]
+          },
+          "color": { "mode": "thresholds" },
+          "decimals": 0
+        }
+      },
+      "options": { "graphMode": "area", "colorMode": "background", "textMode": "auto" },
+      "targets": [
+        { "expr": "increase(rate_limited_total{instance=~\"$instance\"}[1m])", "legendFormat": "Rate Limited" }
+      ]
+    },
+
+    {
+      "title": "Sessions",
+      "type": "row",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 5 },
+      "collapsed": false
+    },
+    {
+      "title": "Active Sessions Over Time",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 6 },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 20, "lineWidth": 2, "stacking": { "mode": "none" } },
+          "color": { "mode": "palette-classic" }
+        }
+      },
+      "options": { "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "expr": "sessions_active{instance=~\"$instance\"}", "legendFormat": "Total Active" },
+        { "expr": "sessions_active_per_server{instance=~\"$instance\", server=~\"$server\"}", "legendFormat": "{{server}}" }
+      ]
+    },
+    {
+      "title": "Sessions Created / min (by server)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 6 },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 20, "lineWidth": 2, "drawStyle": "bars", "stacking": { "mode": "normal" } },
+          "color": { "mode": "palette-classic" },
+          "unit": "short"
+        }
+      },
+      "targets": [
+        { "expr": "increase(sessions_created_total{instance=~\"$instance\", server=~\"$server\"}[1m])", "legendFormat": "{{server}}" }
+      ]
+    },
+    {
+      "title": "Session Duration Distribution",
+      "type": "heatmap",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 14 },
+      "options": {
+        "calculate": false,
+        "yAxis": { "unit": "s" },
+        "color": { "scheme": "Oranges" },
+        "cellGap": 1
+      },
+      "targets": [
+        { "expr": "increase(session_duration_seconds_bucket{instance=~\"$instance\"}[5m])", "legendFormat": "{{le}}", "format": "heatmap" }
+      ]
+    },
+    {
+      "title": "Disconnects / min (by reason)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 14 },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 30, "lineWidth": 1, "drawStyle": "bars", "stacking": { "mode": "normal" } },
+          "color": { "mode": "palette-classic" },
+          "unit": "short"
+        }
+      },
+      "targets": [
+        { "expr": "increase(disconnects_total{instance=~\"$instance\"}[1m]) > 0", "legendFormat": "{{reason}}" }
+      ]
+    },
+    {
+      "title": "Sessions Reaped / min",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 22 },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 10, "lineWidth": 2 },
+          "color": { "fixedColor": "orange", "mode": "fixed" },
+          "unit": "short"
+        }
+      },
+      "targets": [
+        { "expr": "increase(sessions_reaped_total{instance=~\"$instance\"}[1m])", "legendFormat": "Reaped" }
+      ]
+    },
+    {
+      "title": "Connections Rejected (Backends Offline)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 22 },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 20, "lineWidth": 2 },
+          "color": { "fixedColor": "red", "mode": "fixed" },
+          "unit": "short"
+        }
+      },
+      "targets": [
+        { "expr": "increase(connections_rejected_offline_total{instance=~\"$instance\"}[1m])", "legendFormat": "Rejected (offline)" }
+      ]
+    },
+
+    {
+      "title": "Traffic",
+      "type": "row",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 30 },
+      "collapsed": false
+    },
+    {
+      "title": "Packets / sec (by direction)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 31 },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 15, "lineWidth": 2 },
+          "color": { "mode": "palette-classic" },
+          "unit": "pps"
+        }
+      },
+      "options": { "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "expr": "rate(packets_relayed_total{instance=~\"$instance\", direction=\"client_to_backend\"}[5m])", "legendFormat": "Client → Backend" },
+        { "expr": "rate(packets_relayed_total{instance=~\"$instance\", direction=\"backend_to_client\"}[5m])", "legendFormat": "Backend → Client" }
+      ]
+    },
+    {
+      "title": "Throughput (by direction)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 31 },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 15, "lineWidth": 2 },
+          "color": { "mode": "palette-classic" },
+          "unit": "Bps"
+        }
+      },
+      "options": { "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "expr": "rate(bytes_relayed_total{instance=~\"$instance\", direction=\"client_to_backend\"}[5m])", "legendFormat": "Client → Backend" },
+        { "expr": "rate(bytes_relayed_total{instance=~\"$instance\", direction=\"backend_to_client\"}[5m])", "legendFormat": "Backend → Client" }
+      ]
+    },
+
+    {
+      "title": "Queries (A2S)",
+      "type": "row",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 39 },
+      "collapsed": false
+    },
+    {
+      "title": "Queries Handled / sec (by handler)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 40 },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 20, "lineWidth": 2 },
+          "color": { "mode": "palette-classic" },
+          "unit": "ops"
+        }
+      },
+      "targets": [
+        { "expr": "rate(queries_handled_total{instance=~\"$instance\"}[5m])", "legendFormat": "{{handler}}" }
+      ]
+    },
+    {
+      "title": "Queries Relayed / sec",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 40 },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 20, "lineWidth": 2 },
+          "color": { "fixedColor": "blue", "mode": "fixed" },
+          "unit": "ops"
+        }
+      },
+      "targets": [
+        { "expr": "rate(queries_relayed_total{instance=~\"$instance\"}[5m])", "legendFormat": "Relayed" }
+      ]
+    },
+
+    {
+      "title": "Transfers",
+      "type": "row",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 48 },
+      "collapsed": false
+    },
+    {
+      "title": "Transfers / min (by target)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 49 },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 20, "lineWidth": 2, "drawStyle": "bars", "stacking": { "mode": "normal" } },
+          "color": { "mode": "palette-classic" },
+          "unit": "short"
+        }
+      },
+      "targets": [
+        { "expr": "increase(transfers_total{instance=~\"$instance\", target=~\"$server\"}[1m])", "legendFormat": "{{target}} ({{result}})" }
+      ]
+    },
+    {
+      "title": "Transfer Duration (p50 / p95 / p99)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 49 },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 10, "lineWidth": 2 },
+          "color": { "mode": "palette-classic" },
+          "unit": "s"
+        }
+      },
+      "targets": [
+        { "expr": "histogram_quantile(0.50, sum(rate(transfer_duration_seconds_bucket{instance=~\"$instance\"}[5m])) by (le))", "legendFormat": "p50" },
+        { "expr": "histogram_quantile(0.95, sum(rate(transfer_duration_seconds_bucket{instance=~\"$instance\"}[5m])) by (le))", "legendFormat": "p95" },
+        { "expr": "histogram_quantile(0.99, sum(rate(transfer_duration_seconds_bucket{instance=~\"$instance\"}[5m])) by (le))", "legendFormat": "p99" }
+      ]
+    },
+    {
+      "title": "Transfer Duration Heatmap",
+      "type": "heatmap",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 57 },
+      "options": {
+        "calculate": false,
+        "yAxis": { "unit": "s" },
+        "color": { "scheme": "Blues" },
+        "cellGap": 1
+      },
+      "targets": [
+        { "expr": "increase(transfer_duration_seconds_bucket{instance=~\"$instance\"}[5m])", "legendFormat": "{{le}}", "format": "heatmap" }
+      ]
+    },
+    {
+      "title": "Transfer Reconnects / min (by server)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 57 },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 20, "lineWidth": 2, "drawStyle": "bars" },
+          "color": { "mode": "palette-classic" },
+          "unit": "short"
+        }
+      },
+      "targets": [
+        { "expr": "increase(transfer_reconnects_total{instance=~\"$instance\", server=~\"$server\"}[1m])", "legendFormat": "{{server}}" }
+      ]
+    },
+
+    {
+      "title": "Routing & Authentication",
+      "type": "row",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 65 },
+      "collapsed": false
+    },
+    {
+      "title": "Routing Decisions / min (by method)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 66 },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 20, "lineWidth": 2, "drawStyle": "bars", "stacking": { "mode": "normal" } },
+          "color": { "mode": "palette-classic" },
+          "unit": "short"
+        }
+      },
+      "targets": [
+        { "expr": "increase(routing_decisions_total{instance=~\"$instance\"}[1m]) > 0", "legendFormat": "{{method}}" }
+      ]
+    },
+    {
+      "title": "SteamID Extractions / min",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 66 },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 20, "lineWidth": 2 },
+          "color": { "mode": "palette-classic" },
+          "unit": "short"
+        }
+      },
+      "targets": [
+        { "expr": "increase(steamid_extractions_total{instance=~\"$instance\"}[1m])", "legendFormat": "{{result}}" }
+      ]
+    },
+    {
+      "title": "Triage Insertions / min",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 74 },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 10, "lineWidth": 2 },
+          "color": { "fixedColor": "purple", "mode": "fixed" },
+          "unit": "short"
+        }
+      },
+      "targets": [
+        { "expr": "increase(triage_insertions_total{instance=~\"$instance\"}[1m])", "legendFormat": "Triage Insertions" }
+      ]
+    },
+    {
+      "title": "Triage Redirects / min (by target)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 74 },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 20, "lineWidth": 2, "drawStyle": "bars" },
+          "color": { "mode": "palette-classic" },
+          "unit": "short"
+        }
+      },
+      "targets": [
+        { "expr": "increase(triage_redirects_total{instance=~\"$instance\"}[1m])", "legendFormat": "{{target}}" }
+      ]
+    },
+    {
+      "title": "Password Injections / min",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 74 },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 10, "lineWidth": 2 },
+          "color": { "fixedColor": "green", "mode": "fixed" },
+          "unit": "short"
+        }
+      },
+      "targets": [
+        { "expr": "increase(password_injections_total{instance=~\"$instance\"}[1m])", "legendFormat": "Injections" }
+      ]
+    },
+
+    {
+      "title": "Latency",
+      "type": "row",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 82 },
+      "collapsed": false
+    },
+    {
+      "title": "Connect-to-Play Latency (p50 / p95 / p99)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 83 },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 10, "lineWidth": 2 },
+          "color": { "mode": "palette-classic" },
+          "unit": "s"
+        }
+      },
+      "targets": [
+        { "expr": "histogram_quantile(0.50, sum(rate(connect_to_play_seconds_bucket{instance=~\"$instance\"}[5m])) by (le))", "legendFormat": "p50" },
+        { "expr": "histogram_quantile(0.95, sum(rate(connect_to_play_seconds_bucket{instance=~\"$instance\"}[5m])) by (le))", "legendFormat": "p95" },
+        { "expr": "histogram_quantile(0.99, sum(rate(connect_to_play_seconds_bucket{instance=~\"$instance\"}[5m])) by (le))", "legendFormat": "p99" }
+      ]
+    },
+    {
+      "title": "Connect-to-Play Heatmap",
+      "type": "heatmap",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 83 },
+      "options": {
+        "calculate": false,
+        "yAxis": { "unit": "s" },
+        "color": { "scheme": "Greens" },
+        "cellGap": 1
+      },
+      "targets": [
+        { "expr": "increase(connect_to_play_seconds_bucket{instance=~\"$instance\"}[5m])", "legendFormat": "{{le}}", "format": "heatmap" }
+      ]
+    },
+
+    {
+      "title": "Daemon & Infrastructure",
+      "type": "row",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 91 },
+      "collapsed": false
+    },
+    {
+      "title": "Daemon Connection Status",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 92 },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 30, "lineWidth": 2 },
+          "min": 0,
+          "max": 1,
+          "mappings": [
+            { "type": "value", "options": { "0": { "text": "Offline" }, "1": { "text": "Connected" } } }
+          ],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "red", "value": null },
+              { "color": "green", "value": 1 }
+            ]
+          },
+          "color": { "mode": "thresholds" }
+        }
+      },
+      "targets": [
+        { "expr": "daemon_connected{instance=~\"$instance\"}", "legendFormat": "Daemon" }
+      ]
+    },
+    {
+      "title": "Daemon Reconnects / min",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 92 },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 20, "lineWidth": 2, "drawStyle": "bars" },
+          "color": { "fixedColor": "orange", "mode": "fixed" },
+          "unit": "short"
+        }
+      },
+      "targets": [
+        { "expr": "increase(daemon_reconnects_total{instance=~\"$instance\"}[1m])", "legendFormat": "Reconnects" }
+      ]
+    },
+    {
+      "title": "Daemon Events / min (by type)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 92 },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 20, "lineWidth": 2, "drawStyle": "bars", "stacking": { "mode": "normal" } },
+          "color": { "mode": "palette-classic" },
+          "unit": "short"
+        }
+      },
+      "targets": [
+        { "expr": "increase(daemon_events_received_total{instance=~\"$instance\"}[1m]) > 0", "legendFormat": "{{event_type}}" }
+      ]
+    },
+    {
+      "title": "Daemon Cache Age",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 100 },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 10, "lineWidth": 2 },
+          "unit": "s",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "yellow", "value": 30 },
+              { "color": "red", "value": 120 }
+            ]
+          },
+          "color": { "mode": "thresholds" }
+        }
+      },
+      "targets": [
+        { "expr": "daemon_cache_age_seconds{instance=~\"$instance\"}", "legendFormat": "Cache Age" }
+      ]
+    },
+    {
+      "title": "Config Reloads / min",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 100 },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 20, "lineWidth": 2, "drawStyle": "bars" },
+          "color": { "mode": "palette-classic" },
+          "unit": "short"
+        }
+      },
+      "targets": [
+        { "expr": "increase(config_reloads_total{instance=~\"$instance\"}[1m]) > 0", "legendFormat": "{{result}}" }
+      ]
+    },
+    {
+      "title": "Relay Panics / min",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 100 },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 30, "lineWidth": 2, "drawStyle": "bars" },
+          "color": { "fixedColor": "dark-red", "mode": "fixed" },
+          "unit": "short",
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              { "color": "green", "value": null },
+              { "color": "red", "value": 1 }
+            ]
+          }
+        }
+      },
+      "targets": [
+        { "expr": "increase(relay_panics_total{instance=~\"$instance\"}[1m])", "legendFormat": "Panics" }
+      ]
+    },
+
+    {
+      "title": "Totals & Breakdown",
+      "type": "row",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 108 },
+      "collapsed": false
+    },
+    {
+      "title": "Disconnect Reasons (all time)",
+      "type": "barchart",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 109 },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" }
+        }
+      },
+      "options": { "orientation": "horizontal" },
+      "targets": [
+        { "expr": "disconnects_total{instance=~\"$instance\"}", "legendFormat": "{{reason}}", "instant": true }
+      ]
+    },
+    {
+      "title": "Routing Methods (all time)",
+      "type": "barchart",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 109 },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" }
+        }
+      },
+      "options": { "orientation": "horizontal" },
+      "targets": [
+        { "expr": "routing_decisions_total{instance=~\"$instance\"}", "legendFormat": "{{method}}", "instant": true }
+      ]
+    },
+    {
+      "title": "Sessions Per Server (all time)",
+      "type": "barchart",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 109 },
+      "fieldConfig": {
+        "defaults": {
+          "color": { "mode": "palette-classic" }
+        }
+      },
+      "options": { "orientation": "horizontal" },
+      "targets": [
+        { "expr": "sessions_created_total{instance=~\"$instance\"}", "legendFormat": "{{server}}", "instant": true }
+      ]
+    }
+  ]
+}

@@ -7,39 +7,26 @@ fn parse_example_config() {
         bind = "0.0.0.0:27015"
         max_players = 128
 
-        [[server]]
-        name = "lobby"
-        address = "127.0.0.1:27016"
-        default = true
-        max_players = 32
-
-        [[server]]
-        name = "darkrp-1"
-        address = "127.0.0.1:27017"
-        max_players = 64
+        [daemon]
+        address = "127.0.0.1:50052"
+        proxy_id = "test-proxy"
+        public_address = "1.2.3.4:27015"
     "#;
 
-    let config: Config = toml::from_str(toml_str).unwrap();
-    assert_eq!(config.servers.len(), 2);
-    assert_eq!(config.default_server().name, "lobby");
-    assert!(config.validate().is_ok());
+    let config = Config::parse(toml_str).unwrap();
+    assert_eq!(config.proxy.max_players, 128);
+    assert_eq!(config.daemon.proxy_id, "test-proxy");
 }
 
 #[test]
-fn reject_no_default() {
+fn reject_missing_daemon() {
     let toml_str = r#"
         [proxy]
         bind = "0.0.0.0:27015"
         max_players = 128
-
-        [[server]]
-        name = "lobby"
-        address = "127.0.0.1:27016"
-        max_players = 32
     "#;
 
-    let config: Config = toml::from_str(toml_str).unwrap();
-    assert!(config.validate().is_err());
+    assert!(Config::parse(toml_str).is_err());
 }
 
 #[test]
@@ -52,11 +39,10 @@ fn hot_reload_swaps_config() {
         bind = "0.0.0.0:27015"
         max_players = 64
 
-        [[server]]
-        name = "lobby"
-        address = "127.0.0.1:27016"
-        default = true
-        max_players = 32
+        [daemon]
+        address = "127.0.0.1:50052"
+        proxy_id = "test-proxy"
+        public_address = "1.2.3.4:27015"
     "#;
     std::fs::write(&path, v1).unwrap();
 
@@ -81,11 +67,10 @@ fn hot_reload_keeps_old_on_error() {
         bind = "0.0.0.0:27015"
         max_players = 64
 
-        [[server]]
-        name = "lobby"
-        address = "127.0.0.1:27016"
-        default = true
-        max_players = 32
+        [daemon]
+        address = "127.0.0.1:50052"
+        proxy_id = "test-proxy"
+        public_address = "1.2.3.4:27015"
     "#;
     std::fs::write(&path, valid).unwrap();
 

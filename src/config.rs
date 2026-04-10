@@ -1,16 +1,14 @@
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     pub proxy: ProxyConfig,
-    #[serde(rename = "server")]
-    pub servers: Vec<ServerConfig>,
+    /// Connector daemon connection.
+    pub daemon: DaemonConfig,
     /// Optional Steam Game Server registration.  When enabled the proxy
     /// registers itself with Steam so it appears in the server browser.
-    /// No actual game server is spawned — the Steamworks SDK handles
-    /// heartbeats and A2S query responses directly.
     #[serde(default)]
     pub steam_auth: Option<SteamAuthConfig>,
 }
@@ -25,10 +23,6 @@ pub struct ProxyConfig {
     pub session_timeout: u64,
     #[serde(default = "default_relay_workers")]
     pub relay_workers: u32,
-    #[serde(default = "default_health_check_interval")]
-    pub health_check_interval: u64,
-    #[serde(default = "default_health_check_failures")]
-    pub health_check_failures: u32,
     #[serde(default = "default_rate_limit_per_ip")]
     pub rate_limit_per_ip: u32,
     /// How long (in seconds) a transfer intent stays valid after the proxy
@@ -39,12 +33,9 @@ pub struct ProxyConfig {
     /// HTTP port for Prometheus /metrics endpoint. Disabled when omitted.
     #[serde(default)]
     pub metrics_bind: Option<SocketAddr>,
-    /// Directory for daily log files (`YYYY/MM/DD.log`). Disabled when omitted.
-    /// In Docker this is typically mounted as a volume at `/logs`.
-    #[serde(default)]
-    pub log_dir: Option<String>,
     /// Message shown to clients who try to connect when all backends are offline.
-    /// Displayed as a popup dialog in GMod. Defaults to a generic offline message.
+    /// Displayed as a popup dialog in GMod. Overridden by the daemon-provided
+    /// offline_message once connected.
     #[serde(default)]
     pub offline_message: Option<String>,
 }
@@ -57,14 +48,6 @@ fn default_relay_workers() -> u32 {
     3
 }
 
-fn default_health_check_interval() -> u64 {
-    10
-}
-
-fn default_health_check_failures() -> u32 {
-    3
-}
-
 fn default_rate_limit_per_ip() -> u32 {
     3
 }
@@ -72,6 +55,38 @@ fn default_rate_limit_per_ip() -> u32 {
 fn default_transfer_intent_ttl() -> u64 {
     15
 }
+
+// ── Daemon config ────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DaemonConfig {
+    /// Daemon gRPC address (e.g. `"127.0.0.1:50052"`).
+    pub address: String,
+    /// Unique identifier for this proxy instance.
+    pub proxy_id: String,
+    /// Public address (ip:port) players use to connect to this proxy.
+    /// Sent to the daemon so other proxies and game servers can reference it
+    /// in rejection messages (e.g. "try connecting to 1.2.3.4:27015 instead").
+    pub public_address: String,
+    /// TLS configuration. When omitted, connects without TLS (for
+    /// local Docker networks).
+    #[serde(default)]
+    pub tls: Option<DaemonTlsConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DaemonTlsConfig {
+    /// Path to the CA certificate (PEM) that signed the daemon's cert.
+    pub ca_cert: String,
+    /// Path to the proxy's client certificate (PEM).
+    pub cert: String,
+    /// Path to the proxy's private key (PEM).
+    pub key: String,
+    /// Expected server name in the daemon's certificate.
+    pub server_name: String,
+}
+
+// ── Steam auth config ────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SteamAuthConfig {
@@ -107,6 +122,16 @@ pub struct SteamAuthConfig {
     /// `version` in a vanilla GMod server console (e.g. `"2024.10.01"`).
     #[serde(default = "default_game_version")]
     pub version: String,
+
+    /// ISO 3166-1 alpha-2 country code (e.g. `"de"`, `"us"`).
+    /// Sets the country flag shown next to the server name in the
+    /// GMod server browser via `sv_location`.
+    #[serde(default)]
+    pub sv_location: Option<String>,
+
+    /// Loading screen URL shown to clients while connecting.
+    #[serde(default)]
+    pub sv_loadingurl: Option<String>,
 }
 
 fn default_hostname() -> String {
@@ -140,103 +165,16 @@ impl SteamAuthConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct ServerConfig {
-    pub name: String,
-    pub address: String,
-    #[serde(default)]
-    pub default: bool,
-    pub max_players: u32,
-
-    /// Lets you password-protect backends from direct joins while
-    /// keeping the proxy seamless for players.
-    #[serde(default)]
-    pub password: Option<String>,
-
-    /// Resolved at config load time via DNS. Avoids repeated lookups on the hot path.
-    #[serde(skip)]
-    pub addr: Option<SocketAddr>,
-}
-
 impl Config {
     pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
-        let mut config: Config = multi_server_common::config::load_config(path)?;
-        config.resolve_addresses()?;
-        config.validate()?;
+        let config: Config = multi_server_common::config::load_config(path)?;
         Ok(config)
     }
 
     pub fn parse(content: &str) -> anyhow::Result<Self> {
-        let mut config: Config = toml::from_str(content)
+        let config: Config = toml::from_str(content)
             .map_err(|e| anyhow::anyhow!("Failed to parse config: {}", e))?;
-        config.resolve_addresses()?;
-        config.validate()?;
         Ok(config)
-    }
-
-    fn resolve_addresses(&mut self) -> anyhow::Result<()> {
-        for server in &mut self.servers {
-            let addr = server
-                .address
-                .to_socket_addrs()
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "Failed to resolve address '{}' for server '{}': {}",
-                        server.address,
-                        server.name,
-                        e
-                    )
-                })?
-                .next()
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Address '{}' for server '{}' resolved to no addresses",
-                        server.address,
-                        server.name,
-                    )
-                })?;
-            server.addr = Some(addr);
-        }
-        Ok(())
-    }
-
-    pub fn validate(&self) -> anyhow::Result<()> {
-        if self.servers.is_empty() {
-            anyhow::bail!("At least one [[server]] must be defined");
-        }
-
-        let default_count = self.servers.iter().filter(|s| s.default).count();
-        if default_count == 0 {
-            anyhow::bail!("Exactly one server must have default = true");
-        }
-        if default_count > 1 {
-            anyhow::bail!("Only one server can have default = true");
-        }
-
-        let mut names = std::collections::HashSet::new();
-        for server in &self.servers {
-            if !names.insert(&server.name) {
-                anyhow::bail!("Duplicate server name: {}", server.name);
-            }
-        }
-
-        let mut addrs = std::collections::HashSet::new();
-        for server in &self.servers {
-            if !addrs.insert(&server.address) {
-                anyhow::bail!("Duplicate server address: {}", server.address);
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Returns the server marked `default = true`.
-    ///
-    /// # Panics
-    /// Panics if no server has `default = true`.  This is guaranteed after
-    /// [`validate()`](Self::validate) succeeds.
-    pub fn default_server(&self) -> &ServerConfig {
-        self.servers.iter().find(|s| s.default).unwrap()
     }
 
     /// Attempt to reload a config file into an existing `ArcSwap`. On
@@ -250,19 +188,5 @@ impl Config {
         let new = Self::load(path)?;
         store.store(std::sync::Arc::new(new));
         Ok(())
-    }
-}
-
-impl ServerConfig {
-    /// Returns the resolved socket address.
-    ///
-    /// # Panics
-    /// Panics if addresses have not been resolved yet.  Always use
-    /// [`Config::load()`] or [`Config::parse()`] which call
-    /// `resolve_addresses()` before returning.
-    #[inline]
-    pub fn socket_addr(&self) -> SocketAddr {
-        self.addr
-            .expect("ServerConfig::addr not resolved — use Config::load()")
     }
 }

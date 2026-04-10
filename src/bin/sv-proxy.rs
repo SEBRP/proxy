@@ -9,15 +9,12 @@ use anyhow::Result;
 use arc_swap::ArcSwap;
 use tokio::net::UdpSocket;
 use tracing::info;
-use tracing_subscriber::EnvFilter;
-use tracing_subscriber::layer::SubscriberExt;
-use tracing_subscriber::util::SubscriberInitExt;
 
-use multi_server_common::file_logger;
-use multi_server_common::log_buffer::{LogBuffer, TuiLogLayer};
-use sv_proxy::ServerHealthMap;
+use multi_server_common::log_buffer::LogBuffer;
+use multi_server_common::{metrics_init, tracing_init};
+use sv_proxy::ProxyState;
 use sv_proxy::config::Config;
-use sv_proxy::health::spawn_health_checker;
+use sv_proxy::daemon_client::spawn_daemon_client;
 use sv_proxy::protocol::build_channel_disconnect;
 use sv_proxy::proxy::Proxy;
 use sv_proxy::session::SessionStore;
@@ -31,21 +28,38 @@ async fn main() -> Result<()> {
 
     let log_buffer = LogBuffer::new();
 
-    // Load config early so we can read log_dir before tracing init.
     let config = Config::load(&config_path)?;
-    let log_dir = config.proxy.log_dir.clone();
 
     let is_tty = std::io::stdout().is_terminal();
-    init_tracing(is_tty, &log_buffer, log_dir.as_deref());
+    tracing_init::init_tracing(
+        is_tty,
+        &log_buffer,
+        std::path::Path::new("/var/sv-proxy/logs"),
+    );
     info!("Loaded config from {:?}", config_path);
 
     if let Some(addr) = config.proxy.metrics_bind {
-        let builder = metrics_exporter_prometheus::PrometheusBuilder::new();
-        builder
-            .with_http_listener(addr)
-            .install()
-            .expect("Failed to install Prometheus exporter");
-        info!("Prometheus metrics on http://{}/metrics", addr);
+        use metrics_exporter_prometheus::Matcher;
+        let handshake_buckets = vec![0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0];
+        let session_buckets = vec![1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0];
+        let bound = metrics_init::init_prometheus(&addr.to_string(), move |b| {
+            b.set_buckets_for_metric(
+                Matcher::Prefix("transfer_duration".to_string()),
+                &handshake_buckets,
+            )
+            .expect("invalid transfer_duration buckets")
+            .set_buckets_for_metric(
+                Matcher::Prefix("connect_to_play".to_string()),
+                &handshake_buckets,
+            )
+            .expect("invalid connect_to_play buckets")
+            .set_buckets_for_metric(
+                Matcher::Prefix("session_duration".to_string()),
+                &session_buckets,
+            )
+            .expect("invalid session_duration buckets")
+        })?;
+        info!("Prometheus metrics on http://{}/metrics", bound);
     }
 
     // Record process start time for uptime calculation in Prometheus
@@ -57,14 +71,19 @@ async fn main() -> Result<()> {
             .as_secs_f64(),
     );
 
+    let state = Arc::new(ProxyState::new());
+
+    if let Some(ref msg) = config.proxy.offline_message {
+        state.set_offline_message(msg);
+    }
+
     let config = Arc::new(ArcSwap::new(Arc::new(config)));
     let sessions = SessionStore::new();
 
     spawn_config_reloader(config_path.clone(), config.clone());
 
-    let health_map: ServerHealthMap = Arc::new(dashmap::DashMap::new());
-
-    let mut proxy = Proxy::new(config.clone(), sessions.clone(), health_map.clone()).await?;
+    let mut proxy = Proxy::new(config.clone(), sessions.clone(), state.clone()).await?;
+    sessions.set_routing(proxy.routing());
     let listener = proxy.listener();
 
     // Reaper: periodically expire idle sessions and notify both sides.
@@ -84,11 +103,11 @@ async fn main() -> Result<()> {
                 metrics::counter!("sessions_reaped_total").increment(expired.len() as u64);
                 for (client_addr, session) in &expired {
                     let out_seq = session
-                        .last_backend_seq
+                        .channel.last_backend_seq
                         .load(Ordering::Relaxed)
                         .wrapping_add(1);
-                    let in_ack = session.last_client_seq.load(Ordering::Relaxed);
-                    let chal = session.channel_challenge.load(Ordering::Relaxed);
+                    let in_ack = session.channel.last_client_seq.load(Ordering::Relaxed);
+                    let chal = session.channel.channel_challenge.load(Ordering::Relaxed);
                     // Notify client
                     let pkt = build_channel_disconnect(out_seq, in_ack, "Timed out", chal);
                     let _ = reaper_listener.send_to(&pkt, *client_addr).await;
@@ -111,19 +130,19 @@ async fn main() -> Result<()> {
         proxy.set_steam_auth(sh.clone());
     }
 
-    let _health_handle = spawn_health_checker(
+    let daemon_handle = spawn_daemon_client(
         config.clone(),
+        state.clone(),
         sessions.clone(),
         listener.clone(),
-        health_map.clone(),
     );
+    proxy.set_daemon_client(daemon_handle.clone());
 
     if is_tty {
         let transfer_engine = TransferEngine::new(
             sessions.clone(),
             listener.clone(),
-            config.clone(),
-            health_map.clone(),
+            state.clone(),
         );
 
         let proxy_handle = tokio::spawn(async move {
@@ -136,7 +155,7 @@ async fn main() -> Result<()> {
             config.clone(),
             sessions.clone(),
             log_buffer,
-            health_map.clone(),
+            state.clone(),
         );
         app.set_transfer_engine(transfer_engine);
         app.set_listener(listener.clone());
@@ -225,11 +244,11 @@ async fn disconnect_all_clients(sessions: &SessionStore, listener: &Arc<UdpSocke
     for client_addr in &clients {
         if let Some(session) = sessions.get_session(client_addr) {
             let out_seq = session
-                .last_backend_seq
+                .channel.last_backend_seq
                 .load(Ordering::Relaxed)
                 .wrapping_add(1);
-            let in_ack = session.last_client_seq.load(Ordering::Relaxed);
-            let chal = session.channel_challenge.load(Ordering::Relaxed);
+            let in_ack = session.channel.last_client_seq.load(Ordering::Relaxed);
+            let chal = session.channel.channel_challenge.load(Ordering::Relaxed);
             // Notify client
             let pkt = build_channel_disconnect(out_seq, in_ack, reason, chal);
             let _ = listener.send_to(&pkt, *client_addr).await;
@@ -246,32 +265,3 @@ async fn disconnect_all_clients(sessions: &SessionStore, listener: &Arc<UdpSocke
     }
 }
 
-fn init_tracing(is_tty: bool, log_buffer: &LogBuffer, log_dir: Option<&str>) {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-
-    // Optional file-logging layer — writes to <log_dir>/YYYY/MM/DD.log on a
-    // dedicated OS thread so it never blocks the async runtime.
-    let file_layer = log_dir.map(|dir| {
-        let path = PathBuf::from(dir);
-        eprintln!("File logging enabled → {}", path.display());
-        let logger = file_logger::spawn_file_logger(path);
-        file_logger::FileLogLayer::new(logger)
-    });
-
-    if is_tty {
-        // TUI mode: only use the custom layer (no stdout, TUI owns the screen)
-        tracing_subscriber::registry()
-            .with(filter)
-            .with(TuiLogLayer::new(log_buffer.clone()))
-            .with(file_layer)
-            .init();
-    } else {
-        // Headless: standard fmt to stdout + log buffer
-        tracing_subscriber::registry()
-            .with(filter)
-            .with(tracing_subscriber::fmt::layer().with_target(false))
-            .with(TuiLogLayer::new(log_buffer.clone()))
-            .with(file_layer)
-            .init();
-    }
-}

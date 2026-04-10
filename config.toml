@@ -20,14 +20,6 @@ session_timeout = 60
 # 2 is fine for <64 players; 4 for 128+.
 relay_workers = 2
 
-# Interval in seconds between backend health checks.
-# Each check sends an A2S_INFO query and expects a response within 3 s.
-health_check_interval = 10
-
-# Consecutive failed health checks before a backend is declared dead
-# and all its clients are disconnected with a reason message.
-health_check_failures = 3
-
 # Maximum new session creations allowed per IP address per second.
 # IPs exceeding this threshold have handshake packets silently dropped.
 # Set to 0 to disable rate limiting.
@@ -40,43 +32,30 @@ transfer_intent_ttl = 15
 
 # HTTP address for Prometheus /metrics endpoint.
 # Omit or comment out to disable metrics export.
-# metrics_bind = "0.0.0.0:9100"
-
-# Directory for daily log files (YYYY/MM/DD.log).
-# Logs are written on a dedicated thread so proxy performance isn't affected.
-log_dir = "logs"
+metrics_bind = "0.0.0.0:9100"
 
 # =============================================================================
-# Backend servers
-# Each [[server]] block defines a srcds instance the proxy can route to.
+# Daemon connection
+# The proxy receives server list, routing rules, and health status from the
+# connector daemon via gRPC.
 # =============================================================================
 
-[[server]]
-name = "lobby"
-address = "hive_1:27016"
-# If true, new players connect here by default
-default = true
-# Max players this backend can hold (proxy enforces, prevents overfill)
-max_players = 32
-# Optional backend password. When set, the proxy replaces the client's
-# password with this value in every C2S_CONNECT — both initial connections
-# and transfers. This lets you password-protect backends from direct joins
-# while keeping the proxy transparent for players.
-# password = "secret"
+[daemon]
+# Daemon gRPC address (the proxy port, not the game server port)
+address = "grpc-daemon:50052"
+# Unique identifier for this proxy instance (must match the proxy client cert CN)
+proxy_id = "sv-proxy-1"
+# Public address (ip:port) that players use to connect to this proxy.
+# Sent to the daemon so other proxies can reference it in rejection messages.
+public_address = "0.0.0.0:27015"
 
-[[server]]
-name = "darkrp-1"
-address = "hive_2:27017"
-default = false
-max_players = 64
-# password = "secret"
-
-[[server]]
-name = "darkrp-2"
-address = "hive_3:27018"
-default = false
-max_players = 64
-# password = "secret"
+# TLS configuration for mTLS with the daemon.
+# Omit the entire [daemon.tls] section to connect without TLS (e.g. local Docker networks).
+[daemon.tls]
+ca_cert = "certs/ca.crt"
+cert = "certs/proxy.crt"
+key = "certs/proxy.key"
+server_name = "daemon"
 
 # =============================================================================
 # Steam authentication
@@ -90,16 +69,16 @@ max_players = 64
 gslt = ""
 
 # Server browser display name. Supports {players} and {max_players} placeholders.
-# hostname = "sv-proxy [{players}/{max_players}]"
+hostname = "Proxy [{players}/{max_players}]"
 
 # Map and gamemode shown in the server browser.
-# map = "gm_construct"
-# gamemode = "sandbox"
+map = "gm_construct"
+gamemode = "sandbox"
 
 # Override max players shown in server browser (defaults to proxy.max_players).
-# max_players = 128
+max_players = 128
 
-# Game version string reported to Steam. Must match the current GMod version
+# Game version string reported to Steam. Must match atleast the current GMod version
 # or the server will appear as outdated in the browser.
 # Find the correct value by running `version` in a vanilla GMod server console.
-# version = "2024.10.01"
+version = "2025.12.10"

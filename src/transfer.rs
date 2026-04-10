@@ -2,14 +2,12 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use anyhow::{Context, Result, bail};
-use arc_swap::ArcSwap;
+use anyhow::{Context, Result};
 use tokio::net::UdpSocket;
 use tracing::{debug, info, warn};
 
-use crate::config::Config;
-use crate::health::{ServerHealthMap, ServerStatus};
 use crate::protocol::build_retry_command;
+use crate::proxy_state::ProxyState;
 use crate::session::SessionStore;
 
 /// How many copies of the retry packet to send (UDP loss tolerance).
@@ -21,22 +19,19 @@ const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50)
 pub struct TransferEngine {
     sessions: SessionStore,
     listener: Arc<UdpSocket>,
-    config: Arc<ArcSwap<Config>>,
-    health_map: ServerHealthMap,
+    state: Arc<ProxyState>,
 }
 
 impl TransferEngine {
     pub fn new(
         sessions: SessionStore,
         listener: Arc<UdpSocket>,
-        config: Arc<ArcSwap<Config>>,
-        health_map: ServerHealthMap,
+        state: Arc<ProxyState>,
     ) -> Self {
         Self {
             sessions,
             listener,
-            config,
-            health_map,
+            state,
         }
     }
 
@@ -46,26 +41,22 @@ impl TransferEngine {
         target_server_name: &str,
     ) -> Result<()> {
         let start = std::time::Instant::now();
-        let cfg = self.config.load();
-        let target_server = cfg
-            .servers
-            .iter()
-            .find(|s| s.name == target_server_name)
-            .context("Target server not found in config")?;
+        let target_server = self
+            .state
+            .get_server(target_server_name)
+            .context("Target server not found")?;
 
-        let target_status = self
-            .health_map
-            .get(target_server_name)
-            .map(|v| *v)
-            .unwrap_or(ServerStatus::Unknown);
-        if target_status == ServerStatus::Offline {
-            bail!(
-                "Target server '{}' is offline — aborting transfer",
-                target_server_name
+        if target_server.free_slots() <= 0 {
+            anyhow::bail!(
+                "Transfer rejected — target server '{}' is full ({}/{} players, {} bot slots reserved)",
+                target_server_name,
+                target_server.player_count,
+                target_server.effective_max(),
+                target_server.bot_reserve(),
             );
         }
 
-        let new_backend_name = target_server.name.clone();
+        let new_backend_name = target_server.server_id.clone();
 
         info!(
             "Transfer {} → {} (retry method)",
@@ -78,9 +69,9 @@ impl TransferEngine {
                 .sessions
                 .get_session(&client_addr)
                 .context("Session not found for client")?;
-            let backend_seq = session.last_backend_seq.load(Ordering::Acquire);
-            let client_seq = session.last_client_seq.load(Ordering::Acquire);
-            let chal = session.channel_challenge.load(Ordering::Acquire);
+            let backend_seq = session.channel.last_backend_seq.load(Ordering::Acquire);
+            let client_seq = session.channel.last_client_seq.load(Ordering::Acquire);
+            let chal = session.channel.channel_challenge.load(Ordering::Acquire);
             (backend_seq, client_seq, chal)
         };
 
