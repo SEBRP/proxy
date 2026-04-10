@@ -119,7 +119,7 @@ graph TB
 ### Core Components
 
 | Component | Purpose |
-|---|---|
+| --- | --- |
 | **Relay Workers** | `recv_from` / `send_to` loop per packet. Multiple workers share the listener socket via `tokio`. Backend→client relay is handled by `spawn_backend_relay` (`src/relay.rs`), shared between initial connections and post-transfer relays. |
 | **Session Store** | Concurrent `DashMap` mapping client addresses to backend sockets and auth tickets. |
 | **OOB Handler** | Detects connectionless packets (4-byte `0xFFFFFFFF` prefix). Routes queries statelessly, creates sessions on `A2S_GETCHALLENGE`. Checks transfer intents on reconnect. |
