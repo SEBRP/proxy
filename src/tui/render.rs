@@ -5,7 +5,7 @@ use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState};
 
 use multi_server_common::tui as shared_tui;
 
-use super::app::{App, Panel};
+use super::app::{App, MappingKind, Panel};
 use crate::steam_auth::SteamAuthStatus;
 
 pub(super) fn draw_ui(f: &mut ratatui::Frame, app: &mut App) {
@@ -53,8 +53,8 @@ fn draw_header(f: &mut ratatui::Frame, area: Rect, app: &App) {
     title_spans.push(Span::styled("│ Daemon: ", Style::default().fg(Color::Cyan)));
     title_spans.push(Span::styled(daemon_text, Style::default().fg(daemon_color)));
 
-    // Steam auth status
-    if app.steam_auth.is_some() {
+    // Steam auth status + server SteamID
+    if let Some(ref sa) = app.steam_auth {
         let (status_text, status_color) = match app.steam_auth_status {
             SteamAuthStatus::Online => ("online", Color::Green),
             SteamAuthStatus::Starting => ("starting", Color::Yellow),
@@ -63,6 +63,14 @@ fn draw_header(f: &mut ratatui::Frame, area: Rect, app: &App) {
         };
         title_spans.push(Span::styled(" │ Steam: ", Style::default().fg(Color::Cyan)));
         title_spans.push(Span::styled(status_text, Style::default().fg(status_color)));
+
+        let sid = sa.steam_id();
+        if sid != 0 {
+            title_spans.push(Span::styled(
+                format!(" │ SteamID: {}", sid),
+                Style::default().fg(Color::Cyan),
+            ));
+        }
     }
 
     title_spans.push(Span::styled(" ", Style::default().fg(Color::Cyan)));
@@ -81,11 +89,16 @@ fn draw_main(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
 
     let left = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
+        .constraints([
+            Constraint::Percentage(30),
+            Constraint::Percentage(40),
+            Constraint::Percentage(30),
+        ])
         .split(cols[0]);
 
     draw_servers(f, left[0], app);
     draw_players(f, left[1], app);
+    draw_mappings(f, left[2], app);
     draw_logs(f, cols[1], app);
 }
 
@@ -189,6 +202,60 @@ fn draw_players(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
     f.render_stateful_widget(table, area, &mut state);
 }
 
+fn draw_mappings(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
+    let focused = app.focused == Panel::Mappings;
+    let border_color = shared_tui::focused_border_color(focused);
+
+    let header = Row::new(vec![
+        Cell::from("IP"),
+        Cell::from("SteamID64"),
+        Cell::from("Type"),
+        Cell::from("Age"),
+    ])
+    .style(Style::default().fg(Color::Cyan).bold());
+
+    let rows: Vec<Row> = app
+        .mappings
+        .iter()
+        .map(|m| {
+            let (kind_text, kind_color) = match m.kind {
+                MappingKind::Session => ("session", Color::Green),
+                MappingKind::Triage => ("triage", Color::Yellow),
+            };
+            let age = shared_tui::format_duration(m.age.as_secs());
+            Row::new(vec![
+                Cell::from(m.ip.clone()),
+                Cell::from(m.steam_id_64.to_string()),
+                Cell::from(Span::styled(kind_text, Style::default().fg(kind_color))),
+                Cell::from(age),
+            ])
+        })
+        .collect();
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Percentage(25),
+            Constraint::Percentage(35),
+            Constraint::Percentage(15),
+            Constraint::Percentage(25),
+        ],
+    )
+    .header(header)
+    .block(
+        Block::bordered()
+            .title(format!(" Mappings ({}) ", app.mappings.len()))
+            .border_style(Style::default().fg(border_color)),
+    )
+    .row_highlight_style(Style::default().bg(Color::DarkGray).bold());
+
+    let mut state = TableState::default();
+    if !app.mappings.is_empty() {
+        state.select(Some(app.mapping_cursor));
+    }
+    f.render_stateful_widget(table, area, &mut state);
+}
+
 fn draw_logs(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
     let rendered_scroll = shared_tui::draw_tracing_log_panel(
         f,
@@ -244,6 +311,7 @@ fn draw_footer(f: &mut ratatui::Frame, area: Rect, app: &App) {
                 extra.extend(shared_tui::keybind("Enter", "transfer"));
                 extra.extend(shared_tui::keybind("d", "kick"));
             }
+            Panel::Mappings => {}
             Panel::Logs => {}
         }
         if app.steam_auth.is_some() {

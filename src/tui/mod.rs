@@ -75,6 +75,7 @@ pub async fn run_tui(mut app: App) -> Result<()> {
                 KeyCode::Enter => match app.focused {
                     Panel::Servers => {}
                     Panel::Players => app.open_transfer_popup(),
+                    Panel::Mappings => {}
                     Panel::Logs => {}
                 },
 

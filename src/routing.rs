@@ -124,6 +124,27 @@ impl RoutingState {
     pub fn remove_steam_id(&self, addr: &SocketAddr) {
         self.steam_ids.remove(addr);
     }
+
+    /// Snapshot of the triage map for TUI display.
+    /// Returns (IP, SteamID64, elapsed since creation).
+    pub fn triage_snapshot(&self) -> Vec<(IpAddr, u64, Duration)> {
+        self.triage
+            .iter()
+            .map(|entry| {
+                let ip = *entry.key();
+                let te = entry.value();
+                (ip, te.steam_id_64, te.created_at.elapsed())
+            })
+            .collect()
+    }
+
+    /// Snapshot of the permanent SteamID map for TUI display.
+    pub fn steam_id_snapshot(&self) -> Vec<(SocketAddr, u64)> {
+        self.steam_ids
+            .iter()
+            .map(|entry| (*entry.key(), *entry.value()))
+            .collect()
+    }
 }
 
 impl Default for RoutingState {
