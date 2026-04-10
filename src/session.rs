@@ -153,6 +153,11 @@ impl SessionStore {
         self.routing = Some(routing);
     }
 
+    /// Access the routing state (if attached) for TUI display.
+    pub fn routing(&self) -> Option<&RoutingState> {
+        self.routing.as_ref()
+    }
+
     /// Attach a disconnect report sender.  When a session is removed,
     /// its SteamID64 (if non-zero) is sent through this channel.
     pub fn set_disconnect_tx(&mut self, tx: mpsc::UnboundedSender<u64>) {
@@ -431,6 +436,7 @@ impl SessionStore {
                     backend_addr: s.backend_addr,
                     backend_name: s.backend_name.clone(),
                     connected_secs: now.duration_since(s.connected_at).as_secs(),
+                    steam_id_64: s.channel.steam_id_64.load(Ordering::Acquire),
                 }
             })
             .collect()
@@ -514,6 +520,7 @@ pub struct SessionSnapshot {
     pub backend_addr: SocketAddr,
     pub backend_name: String,
     pub connected_secs: u64,
+    pub steam_id_64: u64,
 }
 
 /// A snapshot of a fully-authenticated session, used to re-report

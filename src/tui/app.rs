@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use tokio::net::UdpSocket;
@@ -21,6 +22,7 @@ const MAX_LOG_LINES: usize = 1000;
 pub enum Panel {
     Servers,
     Players,
+    Mappings,
     Logs,
 }
 
@@ -28,7 +30,8 @@ impl Panel {
     pub fn next(self) -> Self {
         match self {
             Panel::Servers => Panel::Players,
-            Panel::Players => Panel::Logs,
+            Panel::Players => Panel::Mappings,
+            Panel::Mappings => Panel::Logs,
             Panel::Logs => Panel::Servers,
         }
     }
@@ -37,7 +40,8 @@ impl Panel {
         match self {
             Panel::Servers => Panel::Logs,
             Panel::Players => Panel::Servers,
-            Panel::Logs => Panel::Players,
+            Panel::Mappings => Panel::Players,
+            Panel::Logs => Panel::Mappings,
         }
     }
 }
@@ -91,6 +95,23 @@ pub struct KickPopup {
     pub current_server: String,
 }
 
+/// A row in the IP→SteamID mappings panel.
+#[derive(Debug, Clone)]
+pub struct MappingRow {
+    pub ip: String,
+    pub steam_id_64: u64,
+    pub age: Duration,
+    pub kind: MappingKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MappingKind {
+    /// Active session — stays as long as the player is connected.
+    Session,
+    /// Triage entry — short-lived (10s TTL).
+    Triage,
+}
+
 /// TUI application state — refreshed every tick from live data
 pub struct App {
     pub config: Arc<ArcSwap<Config>>,
@@ -103,11 +124,13 @@ pub struct App {
     pub focused: Panel,
     pub server_cursor: usize,
     pub player_cursor: usize,
+    pub mapping_cursor: usize,
     pub log_scroll: usize,
     pub auto_scroll: bool,
     pub log_level: Level,
     pub servers: Vec<ServerRow>,
     pub players: Vec<SessionSnapshot>,
+    pub mappings: Vec<MappingRow>,
     pub logs: VecDeque<LogEntry>,
     pub transfer_popup: Option<TransferPopup>,
     pub kick_popup: Option<KickPopup>,
@@ -133,11 +156,13 @@ impl App {
             focused: Panel::Servers,
             server_cursor: 0,
             player_cursor: 0,
+            mapping_cursor: 0,
             log_scroll: 0,
             auto_scroll: true,
             log_level: Level::INFO,
             servers: Vec::new(),
             players: Vec::new(),
+            mappings: Vec::new(),
             logs: VecDeque::with_capacity(MAX_LOG_LINES),
             transfer_popup: None,
             kick_popup: None,
@@ -192,12 +217,50 @@ impl App {
         self.players
             .sort_by(|a, b| a.backend_name.cmp(&b.backend_name));
 
+        // Build IP→SteamID mappings from active sessions + triage map.
+        self.mappings.clear();
+        // Active sessions with known SteamIDs.
+        for p in &self.players {
+            if p.steam_id_64 != 0 {
+                self.mappings.push(MappingRow {
+                    ip: p.client_addr.ip().to_string(),
+                    steam_id_64: p.steam_id_64,
+                    age: Duration::from_secs(p.connected_secs),
+                    kind: MappingKind::Session,
+                });
+            }
+        }
+        // Triage entries (short-lived).
+        if let Some(routing) = self.sessions.routing() {
+            let session_ips: std::collections::HashSet<IpAddr> = self
+                .mappings
+                .iter()
+                .filter(|m| m.kind == MappingKind::Session)
+                .map(|m| m.ip.parse::<IpAddr>().unwrap())
+                .collect();
+            for (ip, steam_id, age) in routing.triage_snapshot() {
+                // Skip triage entries that already have an active session row.
+                if !session_ips.contains(&ip) {
+                    self.mappings.push(MappingRow {
+                        ip: ip.to_string(),
+                        steam_id_64: steam_id,
+                        age,
+                        kind: MappingKind::Triage,
+                    });
+                }
+            }
+        }
+        self.mappings.sort_by(|a, b| a.ip.cmp(&b.ip));
+
         // Clamp cursors
         if !self.servers.is_empty() {
             self.server_cursor = self.server_cursor.min(self.servers.len() - 1);
         }
         if !self.players.is_empty() {
             self.player_cursor = self.player_cursor.min(self.players.len() - 1);
+        }
+        if !self.mappings.is_empty() {
+            self.mapping_cursor = self.mapping_cursor.min(self.mappings.len() - 1);
         }
     }
 
@@ -208,6 +271,9 @@ impl App {
             }
             Panel::Players => {
                 self.player_cursor = self.player_cursor.saturating_sub(1);
+            }
+            Panel::Mappings => {
+                self.mapping_cursor = self.mapping_cursor.saturating_sub(1);
             }
             Panel::Logs => {
                 self.log_scroll = self.log_scroll.saturating_sub(1);
@@ -226,6 +292,11 @@ impl App {
             Panel::Players => {
                 if !self.players.is_empty() {
                     self.player_cursor = (self.player_cursor + 1).min(self.players.len() - 1);
+                }
+            }
+            Panel::Mappings => {
+                if !self.mappings.is_empty() {
+                    self.mapping_cursor = (self.mapping_cursor + 1).min(self.mappings.len() - 1);
                 }
             }
             Panel::Logs => {
