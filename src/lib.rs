@@ -5,14 +5,22 @@
 //! transfers without client reconnects.
 
 pub mod config;
-pub mod health;
+pub mod daemon_client;
 pub mod protocol;
 pub mod proxy;
+pub mod proxy_state;
 pub mod rate_limiter;
+pub mod rejection_messages;
 pub mod relay;
+pub mod routing;
 pub mod session;
 pub mod steam_auth;
 pub mod transfer;
 pub mod tui;
 
-pub use health::{ServerHealthMap, ServerStatus};
+/// Generated gRPC client stubs and message types from `proxy.proto`.
+pub mod proto {
+    tonic::include_proto!("proxy");
+}
+
+pub use proxy_state::ProxyState;

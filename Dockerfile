@@ -1,28 +1,4 @@
-# ─── Build stage ───
-FROM rust:1.93-slim AS builder
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    pkg-config git ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
-
-WORKDIR /build
-COPY Cargo.toml Cargo.lock* ./
-COPY src/ src/
-
-# Build with .netrc for GitHub authentication
-RUN --mount=type=secret,id=git_token \
-    echo "machine github.com login x-access-token password $(cat /run/secrets/git_token)" > ~/.netrc && \
-    chmod 600 ~/.netrc && \
-    CARGO_NET_GIT_FETCH_WITH_CLI=true cargo build --release && \
-    strip target/release/sv-proxy && \
-    rm ~/.netrc && \
-    # steamworks-sys places libsteam_api.so in its build script output directory
-    # (target/release/build/steamworks-sys-<hash>/out/...), not in target/release/.
-    # Copy it to a well-known location so the runtime stage can pick it up.
-    find target/release/build -name "libsteam_api.so" -exec cp {} target/release/libsteam_api.so \;
-
-# ─── Steam SDK redistributable ───
-# Download steamclient.so via SteamCMD (app 1007).
+# ─── Steam SDK redistributable (independent — runs in parallel with build) ───
 FROM steamcmd/steamcmd:ubuntu-24 AS steamcmd
 
 RUN steamcmd \
@@ -32,40 +8,78 @@ RUN steamcmd \
     +app_update 1007 validate \
     +quit
 
+# ─── Build stage ───
+FROM rust:1.93-slim-bookworm AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config git ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /build
+
+# 1) Copy manifests + build script + proto (changes rarely)
+COPY Cargo.toml Cargo.lock* build.rs ./
+COPY proto/ proto/
+
+# 2) Dummy source to pre-build dependencies (cached layer)
+RUN mkdir src && echo "fn main() {}" > src/main.rs
+
+RUN --mount=type=secret,id=git_token \
+    --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/build/target \
+    echo "machine github.com login x-access-token password $(cat /run/secrets/git_token)" > ~/.netrc && \
+    chmod 600 ~/.netrc && \
+    CARGO_NET_GIT_FETCH_WITH_CLI=true cargo build --release && \
+    rm ~/.netrc
+
+# 3) Copy real source and rebuild (only this layer invalidates on code changes)
+COPY src/ src/
+RUN touch src/main.rs
+
+RUN --mount=type=secret,id=git_token \
+    --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/build/target \
+    echo "machine github.com login x-access-token password $(cat /run/secrets/git_token)" > ~/.netrc && \
+    chmod 600 ~/.netrc && \
+    CARGO_NET_GIT_FETCH_WITH_CLI=true cargo build --release && \
+    rm ~/.netrc && \
+    # Copy artifacts out of the cache mount (cache mounts are not part of the layer)
+    cp target/release/sv-proxy /tmp/sv-proxy && \
+    strip /tmp/sv-proxy && \
+    find target/release/build -name "libsteam_api.so" -exec cp {} /tmp/libsteam_api.so \;
+
 # ─── Runtime stage ───
-FROM debian:trixie-slim
+FROM debian:bookworm-slim
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
-
-COPY --from=builder /build/target/release/sv-proxy /usr/local/bin/sv-proxy
-
-# Steamworks runtime libraries — required for Steam Game Server registration.
-# The proxy registers directly with Steam via the Steamworks SDK (GameSocketShare
-# mode) — no SRCDS process needed. Both .so files must be present at runtime.
-# libsteam_api.so is the SDK API shim (built by steamworks-sys).
-COPY --from=builder /build/target/release/libsteam_api.so /usr/local/lib/
-# steamclient.so is the Steam engine, loaded at runtime by libsteam_api.
-COPY --from=steamcmd /opt/steam_redist/linux64/steamclient.so /usr/local/lib/
-
-RUN ldconfig && \
-    mkdir -p /root/.steam/sdk64 && \
-    ln -s /usr/local/lib/steamclient.so /root/.steam/sdk64/steamclient.so
-
-COPY config.toml /app/config.toml
-
-# Steamworks SDK requires steam_appid.txt in the working directory.
-RUN echo "4000" > /app/steam_appid.txt
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --no-create-home --shell /usr/sbin/nologin appuser
 
 WORKDIR /app
 
-# The proxy port — expose as UDP only. The actual port depends on config.toml.
-EXPOSE 27015/udp
-# Prometheus metrics (HTTP) — scraped by Prometheus on the internal network.
+# Compiled binary
+COPY --from=builder /tmp/sv-proxy /app/sv-proxy
 
-# Log files are written here (→ mount a volume or host path).
-VOLUME ["/logs"]
+# Steamworks runtime libraries
+COPY --from=builder /tmp/libsteam_api.so /usr/local/lib/
+COPY --from=steamcmd /opt/steam_redist/linux64/steamclient.so /usr/local/lib/
+
+# Steam SDK setup + directories + appid — single layer
+RUN ldconfig && \
+    mkdir -p /home/appuser/.steam/sdk64 && \
+    ln -s /usr/local/lib/steamclient.so /home/appuser/.steam/sdk64/steamclient.so && \
+    chown -R appuser:appuser /home/appuser && \
+    echo "4000" > /app/steam_appid.txt && \
+    mkdir -p /var/sv-proxy/logs /app/certs && chown -R appuser:appuser /var/sv-proxy /app/certs
+
+# Default config — override at runtime by mounting /app/config.toml
+COPY config.toml /app/config.toml
+
+USER appuser
+
+EXPOSE 27015/udp
+VOLUME ["/var/sv-proxy/logs"]
 
 # ──────────────────────────────────────────────────────────────────────────
 # IMPORTANT: Run with --network host in production!
@@ -87,5 +101,5 @@ VOLUME ["/logs"]
 #   sysctl -w net.netfilter.nf_conntrack_max=262144
 # ──────────────────────────────────────────────────────────────────────────
 
-ENTRYPOINT ["sv-proxy"]
+ENTRYPOINT ["/app/sv-proxy"]
 CMD ["--config", "/app/config.toml"]

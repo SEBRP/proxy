@@ -1,6 +1,6 @@
 [package]
 name = "sv_proxy"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 description = "Source Engine thin proxy — seamless server transfers for GMod"
 
@@ -14,7 +14,7 @@ crossterm = { version = "0.29", features = ["event-stream"] }
 
 # Config
 serde = { version = "1", features = ["derive"] }
-toml = "0.9.8"
+toml = "1.1.2"
 
 # Logging
 tracing = "0.1"
@@ -25,6 +25,11 @@ anyhow = "1"
 
 # Bitfield flags
 bitflags = "2"
+
+# gRPC client (daemon connection)
+tonic      = { version = "0.14", features = ["transport", "tls-ring"] }
+tonic-prost = "0.14"
+prost      = "0.14"
 
 # Concurrency
 dashmap = "6"
@@ -40,6 +45,10 @@ steamworks = "0.12"
 
 multi-server-common = { git = "https://github.com/SEBRP/multi-server-common.git", branch = "main" }
 crc32fast = "1.5.0"
+
+[build-dependencies]
+tonic-prost-build = "0.14"
+protox             = "0.9"
 
 [dev-dependencies]
 tempfile = "3"

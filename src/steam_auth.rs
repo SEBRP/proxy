@@ -325,16 +325,24 @@ fn steam_auth_thread(
     // Configure server metadata.
     server.set_product("garrysmod");
     server.set_mod_dir("garrysmod");
-    server.set_game_description(&steam_cfg.gamemode);
+    server.set_game_description("Garry's Mod");
     server.set_dedicated_server(true);
 
     let max_players = steam_cfg.effective_max_players(cfg.proxy.max_players);
     server.set_max_players(max_players as i32);
     server.set_map_name(&steam_cfg.map);
     server.set_game_tags(&steam_cfg.gamemode);
+    server.set_password_protected(false);
 
     let initial_hostname = steam_cfg.resolve_hostname(0, max_players);
     server.set_server_name(&initial_hostname);
+
+    if let Some(ref loc) = steam_cfg.sv_location {
+        server.set_key_value("loc", loc);
+    }
+    if let Some(ref url) = steam_cfg.sv_loadingurl {
+        server.set_key_value("sv_loadingurl", url);
+    }
 
     let master_connected = Arc::new(AtomicBool::new(false));
 
