@@ -21,7 +21,7 @@ use crate::protocol::{
 use crate::proxy_state::ProxyState;
 use crate::rate_limiter::{CLEANUP_INTERVAL, ENTRY_TTL, RateLimiter};
 use crate::relay::spawn_backend_relay;
-use crate::routing::{self, ResolveResult, RouteReason, RoutingState};
+use crate::routing::{self, RejectReason, ResolveResult, RouteReason, RoutingState};
 use crate::session::{ChannelState, Session, SessionStore};
 use crate::steam_auth::SteamAuthHandle;
 
@@ -343,34 +343,38 @@ impl Proxy {
             );
 
             let (target, route_reason) = match resolve {
-                ResolveResult::Server(s, reason) => (Some(s), Some(reason)),
-                ResolveResult::Reject => (None, None),
-            };
-
-            let Some(target) = target else {
-                warn!(
-                    "Rejecting connection from {} — all servers offline",
-                    src_addr
-                );
-                let client_challenge = extract_getchallenge_client_challenge(data).unwrap_or(0);
-                let nanos = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .subsec_nanos();
-                let server_challenge = (nanos as i32)
-                    ^ (src_addr.port() as i32).wrapping_shl(16)
-                    ^ client_challenge.wrapping_mul(0x5851F42D_u32 as i32);
-                let msg = state.offline_message().to_string();
-                pending_challenges.insert(src_addr.ip(), (server_challenge, client_challenge, Instant::now(), msg));
-                let server_steam_id = steam_auth.as_ref().map_or(0u64, |sa| sa.steam_id());
-                let challenge_pkt =
-                    build_s2c_challenge(server_challenge, client_challenge, server_steam_id);
-                let _ = listener.send_to(&challenge_pkt, src_addr).await;
-                debug!(
-                    "Issued offline challenge {} to {}",
-                    server_challenge, src_addr
-                );
-                continue;
+                ResolveResult::Server(s, reason) => (s, reason),
+                ResolveResult::Reject(reject_reason) => {
+                    let (log_reason, msg) = match reject_reason {
+                        RejectReason::NoServers => (
+                            "all servers offline",
+                            state.offline_message().to_string(),
+                        ),
+                        RejectReason::AllFull => (
+                            "all servers full",
+                            crate::rejection_messages::BACKENDS_FULL.to_string(),
+                        ),
+                    };
+                    warn!("Rejecting connection from {} — {}", src_addr, log_reason);
+                    let client_challenge = extract_getchallenge_client_challenge(data).unwrap_or(0);
+                    let nanos = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .subsec_nanos();
+                    let server_challenge = (nanos as i32)
+                        ^ (src_addr.port() as i32).wrapping_shl(16)
+                        ^ client_challenge.wrapping_mul(0x5851F42D_u32 as i32);
+                    pending_challenges.insert(src_addr.ip(), (server_challenge, client_challenge, Instant::now(), msg));
+                    let server_steam_id = steam_auth.as_ref().map_or(0u64, |sa| sa.steam_id());
+                    let challenge_pkt =
+                        build_s2c_challenge(server_challenge, client_challenge, server_steam_id);
+                    let _ = listener.send_to(&challenge_pkt, src_addr).await;
+                    debug!(
+                        "Issued reject challenge {} to {} ({})",
+                        server_challenge, src_addr, log_reason
+                    );
+                    continue;
+                }
             };
 
             // Reject when the proxy is full.
@@ -561,7 +565,7 @@ impl Proxy {
         routing: &RoutingState,
         daemon_client: &Option<DaemonClientHandle>,
         target: crate::proxy_state::BackendServerInfo,
-        route_reason: Option<RouteReason>,
+        route_reason: RouteReason,
         src_addr: SocketAddr,
         data: &[u8],
     ) -> Result<()> {
@@ -595,7 +599,7 @@ impl Proxy {
 
         let is_new = sessions.insert(session);
         if is_new {
-            let reason = route_reason.unwrap_or(RouteReason::DefaultServer);
+            let reason = route_reason;
             if reason == RouteReason::TransferIntent {
                 info!(
                     "[w{}] Transfer reconnect {} → backend {} ({}) via :{}",

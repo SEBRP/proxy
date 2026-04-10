@@ -224,7 +224,7 @@ fn draw_mappings(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
             };
             let age = shared_tui::format_duration(m.age.as_secs());
             Row::new(vec![
-                Cell::from(m.ip.clone()),
+                Cell::from(m.ip.to_string()),
                 Cell::from(m.steam_id_64.to_string()),
                 Cell::from(Span::styled(kind_text, Style::default().fg(kind_color))),
                 Cell::from(age),

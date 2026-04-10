@@ -78,7 +78,7 @@ async fn main() -> Result<()> {
     }
 
     let config = Arc::new(ArcSwap::new(Arc::new(config)));
-    let mut sessions = SessionStore::new();
+    let sessions = SessionStore::new();
 
     spawn_config_reloader(config_path.clone(), config.clone());
 
