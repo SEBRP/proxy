@@ -81,4 +81,4 @@ max_players = 128
 # Game version string reported to Steam. Must match atleast the current GMod version
 # or the server will appear as outdated in the browser.
 # Find the correct value by running `version` in a vanilla GMod server console.
-version = "2025.12.10"
+version = "2025.03.26"
