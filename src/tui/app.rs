@@ -9,7 +9,7 @@ use tracing::Level;
 
 use crate::config::Config;
 use crate::protocol::build_channel_disconnect;
-use crate::proxy_state::ProxyState;
+use crate::state::ProxyState;
 use crate::session::{SessionSnapshot, SessionStore};
 use crate::steam_auth::{SteamAuthHandle, SteamAuthStatus};
 use crate::transfer::TransferEngine;

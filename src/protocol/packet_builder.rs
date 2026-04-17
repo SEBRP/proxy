@@ -1,4 +1,4 @@
-use super::seq::BitWriter;
+use super::bits::BitWriter;
 use super::types::*;
 
 /// Source Engine CRC16: CRC32 folded to 16 bits via XOR.

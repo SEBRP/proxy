@@ -1,6 +1,10 @@
+pub mod transfer_intent;
+
+pub use transfer_intent::TransferIntentStore;
+
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
@@ -11,12 +15,81 @@ use tokio::task::JoinHandle;
 
 use crate::routing::RoutingState;
 
+// ── Session lifecycle state machine ──────────────────────────────────────────
+
+/// The lifecycle phase of a player session.
+///
+/// Each phase that has a natural deadline carries it inline, eliminating the
+/// need for scattered `AtomicBool` flags and `channel_challenge == 0` sentinels.
+/// Transitions are:
+///
+/// ```text
+/// Handshaking → Connecting → Active
+///                          ↘ PendingRedirect → Transferring
+/// ```
+///
+/// The reaper uses `is_expired()` for non-Active phases, and `last_activity`
+/// for `Active` — no special-casing needed.
+#[derive(Debug, Clone)]
+pub enum SessionPhase {
+    /// A2S_GETCHALLENGE received, waiting for C2S_CONNECT.
+    Handshaking { deadline: Instant },
+    /// C2S_CONNECT received and forwarded, SteamID extracted.
+    /// Waiting for first channel packet (challenge capture).
+    Connecting { steam_id_64: u64, deadline: Instant },
+    /// Routing mismatch detected — redirect retry will be sent once
+    /// the channel challenge is captured.
+    PendingRedirect { steam_id_64: u64, target: String, deadline: Instant },
+    /// Fully connected and playing.
+    Active,
+    /// Retry packet sent; waiting for client to disconnect and reconnect
+    /// to the new backend.
+    Transferring { target: String, deadline: Instant },
+}
+
+impl SessionPhase {
+    /// Returns `true` if this phase has a deadline and it has passed.
+    /// `Active` sessions never expire via this method — use `last_activity`.
+    pub fn is_expired(&self) -> bool {
+        match self {
+            Self::Active => false,
+            Self::Handshaking { deadline }
+            | Self::Connecting { deadline, .. }
+            | Self::PendingRedirect { deadline, .. }
+            | Self::Transferring { deadline, .. } => Instant::now() >= *deadline,
+        }
+    }
+
+    /// Short string label used in metrics (`session_phase_total{phase}`).
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Handshaking { .. }     => "handshaking",
+            Self::Connecting { .. }      => "connecting",
+            Self::PendingRedirect { .. } => "pending_redirect",
+            Self::Active                 => "active",
+            Self::Transferring { .. }    => "transferring",
+        }
+    }
+}
+
+/// Default handshake deadline — if we don't see C2S_CONNECT within 30 s
+/// the session is reaped.
+pub const HANDSHAKE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+/// Default connecting deadline — challenge must be captured within 10 s of
+/// C2S_CONNECT, after which the session is zombie.
+pub const CONNECT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+/// Default transfer deadline — client must reconnect within this window.
+/// Matches `transfer_intent_ttl` in config (default 30 s).
+pub const TRANSFER_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub(crate) type SessionId = SocketAddr;
 
-/// Shared atomic state for a single player connection.
+/// Low-level atomic state for a single player connection.
 ///
-/// Created once per connection and shared (via `Arc` fields) between the
-/// `Session`, the backend relay task, and the proxy packet handler.
+/// Shared between the `Session`, the backend relay task, and the proxy
+/// packet handler via `Arc` clones.  Lifecycle decisions (redirect, transfer,
+/// connect-reported) now live in `Session::phase`; only the numeric channel
+/// bookkeeping remains here.
 #[derive(Clone)]
 pub struct ChannelState {
     pub last_backend_seq: Arc<AtomicU32>,
@@ -27,19 +100,10 @@ pub struct ChannelState {
     pub channel_challenge: Arc<AtomicU32>,
     /// Set after injecting the `retry` packet into the client stream.
     /// While true, the proxy applies a +1/-1 seq/ack fixup to compensate
-    /// for the packet the backend doesn't know about.  Cleared when the
-    /// session is torn down by the client's disconnect.
+    /// for the packet the backend doesn't know about.
     pub pending_retry: Arc<AtomicBool>,
     /// SteamID64 extracted from C2S_CONNECT auth ticket.
     pub steam_id_64: Arc<AtomicU64>,
-    /// Set when routing rules indicate this client should be on a different server.
-    /// Checked in relay.rs after channel_challenge is captured.
-    pub needs_redirect: Arc<AtomicBool>,
-    /// Target server name for redirect (set together with needs_redirect).
-    pub redirect_target: Arc<std::sync::Mutex<Option<String>>>,
-    /// True once the client connect has been reported to the daemon and
-    /// permanent SteamID routing has been stored.  Ensures we only report once.
-    pub connect_reported: Arc<AtomicBool>,
 }
 
 impl ChannelState {
@@ -50,9 +114,6 @@ impl ChannelState {
             channel_challenge: Arc::new(AtomicU32::new(0)),
             pending_retry: Arc::new(AtomicBool::new(false)),
             steam_id_64: Arc::new(AtomicU64::new(0)),
-            needs_redirect: Arc::new(AtomicBool::new(false)),
-            redirect_target: Arc::new(std::sync::Mutex::new(None)),
-            connect_reported: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -72,6 +133,9 @@ pub struct Session {
     pub connected_at: Instant,
     pub last_activity: Instant,
     pub channel: ChannelState,
+    /// Current lifecycle phase.  Mutated by the proxy worker and relay task;
+    /// guarded by a `Mutex` so transitions are atomic across both.
+    pub phase: Mutex<SessionPhase>,
 }
 
 impl Session {
@@ -93,7 +157,23 @@ impl Session {
             connected_at: now,
             last_activity: now,
             channel,
+            phase: Mutex::new(SessionPhase::Handshaking {
+                deadline: now + HANDSHAKE_DEADLINE,
+            }),
         }
+    }
+
+    /// Transition to a new phase, updating the `session_phase_total` gauge
+    /// and `session_phase_transitions_total` counter.
+    pub fn transition(&self, new_phase: SessionPhase) {
+        let mut guard = self.phase.lock().unwrap();
+        let old_label = guard.label();
+        let new_label = new_phase.label();
+        metrics::gauge!("session_phase_total", "phase" => old_label).decrement(1.0);
+        metrics::gauge!("session_phase_total", "phase" => new_label).increment(1.0);
+        metrics::counter!("session_phase_transitions_total", "from" => old_label, "to" => new_label)
+            .increment(1);
+        *guard = new_phase;
     }
 }
 
@@ -111,25 +191,16 @@ impl std::fmt::Debug for Session {
             .field("backend_name", &self.backend_name)
             .field("connected_at", &self.connected_at)
             .field("last_activity", &self.last_activity)
-            .field("pending_retry", &self.channel.pending_retry.load(Ordering::Relaxed))
+            .field("phase", &self.phase.lock().unwrap().label())
             .finish()
     }
-}
-
-/// A pending transfer intent: route a reconnecting client to a specific backend.
-#[derive(Debug, Clone)]
-pub struct TransferIntent {
-    pub target_server_name: String,
-    pub created_at: Instant,
 }
 
 #[derive(Debug, Clone)]
 pub struct SessionStore {
     inner: Arc<DashMap<SessionId, Session>>,
-    /// Maps client IP → target backend for reconnecting clients.
-    /// Keyed by IP (not IP:port) because the client port changes on reconnect.
-    /// Cleared after use or after expiry.
-    transfer_intents: Arc<DashMap<std::net::IpAddr, TransferIntent>>,
+    /// Transfer intents: client IP → target backend for reconnecting clients.
+    transfer_intents: TransferIntentStore,
     /// Optional routing state — if set, `remove()` automatically cleans up
     /// the permanent SteamID mapping for the removed session.
     /// Shared across all clones via ArcSwap so it can be set after cloning.
@@ -145,7 +216,7 @@ impl SessionStore {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(DashMap::new()),
-            transfer_intents: Arc::new(DashMap::new()),
+            transfer_intents: TransferIntentStore::new(),
             routing: Arc::new(ArcSwap::new(Arc::new(None))),
             disconnect_tx: Arc::new(ArcSwap::new(Arc::new(None))),
         }
@@ -212,18 +283,6 @@ impl SessionStore {
         }
     }
 
-    pub fn get_last_backend_seq_atomic(&self, client_addr: &SocketAddr) -> Option<Arc<AtomicU32>> {
-        self.inner
-            .get(client_addr)
-            .map(|s| s.channel.last_backend_seq.clone())
-    }
-
-    pub fn get_channel_challenge(&self, client_addr: &SocketAddr) -> u32 {
-        self.inner
-            .get(client_addr)
-            .map(|s| s.channel.channel_challenge.load(Ordering::Relaxed))
-            .unwrap_or(0)
-    }
 
     pub fn set_pending_retry(&self, client_addr: &SocketAddr, pending: bool) {
         if let Some(session) = self.inner.get(client_addr) {
@@ -251,78 +310,26 @@ impl SessionStore {
             .unwrap_or(0)
     }
 
-    pub fn set_needs_redirect(&self, client_addr: &SocketAddr, target: String) {
-        if let Some(session) = self.inner.get(client_addr) {
-            *session.channel.redirect_target.lock().unwrap() = Some(target);
-            session.channel.needs_redirect.store(true, Ordering::Release);
-        }
-    }
-
-    pub fn needs_redirect(&self, client_addr: &SocketAddr) -> bool {
-        self.inner
-            .get(client_addr)
-            .map(|s| s.channel.needs_redirect.load(Ordering::Acquire))
-            .unwrap_or(false)
-    }
-
-    pub fn take_redirect_target(&self, client_addr: &SocketAddr) -> Option<String> {
-        let session = self.inner.get(client_addr)?;
-        if session.channel.needs_redirect.load(Ordering::Acquire) {
-            session.channel.needs_redirect.store(false, Ordering::Release);
-            session.channel.redirect_target.lock().unwrap().take()
-        } else {
-            None
-        }
-    }
-
-    pub fn get_needs_redirect_atomic(&self, client_addr: &SocketAddr) -> Option<Arc<AtomicBool>> {
-        self.inner
-            .get(client_addr)
-            .map(|s| s.channel.needs_redirect.clone())
-    }
-
-    pub fn get_redirect_target_lock(
-        &self,
-        client_addr: &SocketAddr,
-    ) -> Option<Arc<std::sync::Mutex<Option<String>>>> {
-        self.inner
-            .get(client_addr)
-            .map(|s| s.channel.redirect_target.clone())
-    }
 
     /// Store a transfer intent: when a client reconnects from this IP,
     /// route them to `target_server_name` instead of the default.
     pub fn set_transfer_intent(&self, client_ip: std::net::IpAddr, target_server_name: String) {
-        self.transfer_intents.insert(
-            client_ip,
-            TransferIntent {
-                target_server_name,
-                created_at: Instant::now(),
-            },
-        );
+        self.transfer_intents.set(client_ip, target_server_name);
     }
 
-    /// Consume a transfer intent for this IP.  Returns the target server
-    /// name and the time elapsed since the intent was created (i.e. since the
-    /// retry packet was sent), if one was pending and hasn't expired.
+    /// Consume a transfer intent for this IP.  Returns `(target, elapsed)` if
+    /// one exists and hasn't exceeded `max_age`.
     pub fn take_transfer_intent(
         &self,
         client_ip: std::net::IpAddr,
         max_age: std::time::Duration,
     ) -> Option<(String, std::time::Duration)> {
-        let (_, intent) = self.transfer_intents.remove(&client_ip)?;
-        let elapsed = intent.created_at.elapsed();
-        if elapsed < max_age {
-            Some((intent.target_server_name, elapsed))
-        } else {
-            None
-        }
+        self.transfer_intents.take(client_ip, max_age)
     }
 
     /// Remove expired transfer intents.
     pub fn expire_transfer_intents(&self, max_age: std::time::Duration) {
-        self.transfer_intents
-            .retain(|_, intent| intent.created_at.elapsed() < max_age);
+        self.transfer_intents.expire(max_age);
     }
 
     pub fn remove(&self, client_addr: &SocketAddr) -> Option<Session> {
@@ -352,49 +359,51 @@ impl SessionStore {
         self.inner.iter().map(|entry| *entry.key()).collect()
     }
 
-    /// Find and remove sessions that have been idle longer than `timeout`.
-    /// Pending-retry (mid-transfer) sessions use `transfer_timeout` instead,
-    /// which should match the transfer intent TTL — if the client hasn't
-    /// reconnected by then, the old session is a zombie.
-    /// Returns the removed sessions so callers can send disconnect packets
-    /// to both the client and backend.
+    /// Find and remove sessions whose phase has expired or that have been idle
+    /// longer than `timeout`.
+    ///
+    /// - Non-`Active` phases carry their own deadline via `SessionPhase::is_expired()`.
+    /// - `Active` sessions are reaped when `last_activity` exceeds `timeout`.
+    ///
+    /// Returns the removed sessions so the caller can send disconnect packets.
     pub fn expire_inactive(
         &self,
         timeout: std::time::Duration,
-        transfer_timeout: std::time::Duration,
+        _transfer_timeout: std::time::Duration,
     ) -> Vec<(SocketAddr, Session)> {
         let now = Instant::now();
 
-        // Collect addresses to remove — can't send async disconnects inside
-        // DashMap::retain because retain takes a sync closure.
         let mut to_remove = Vec::new();
         for entry in self.inner.iter() {
-            let idle = now.duration_since(entry.value().last_activity);
-            // Mid-transfer sessions are idle by design (client is reconnecting),
-            // but they still need a deadline: if the client never comes back the
-            // session would stay forever.  Use transfer_timeout for these.
-            if entry.value().channel.pending_retry.load(Ordering::Relaxed) {
-                if idle >= transfer_timeout {
-                    tracing::info!(
-                        "Reaping zombie transfer session {} → {} (idle {:.1}s, transfer timeout {:.1}s)",
-                        entry.key(),
-                        entry.value().backend_name,
-                        idle.as_secs_f64(),
-                        transfer_timeout.as_secs_f64(),
-                    );
-                    to_remove.push(*entry.key());
+            let session = entry.value();
+            let phase = session.phase.lock().unwrap();
+            let should_reap = match *phase {
+                SessionPhase::Active => {
+                    let idle = now.duration_since(session.last_activity);
+                    if idle >= timeout {
+                        tracing::info!(
+                            "Reaping idle session {} → {} (idle {:.1}s, timeout {:.1}s)",
+                            entry.key(), session.backend_name,
+                            idle.as_secs_f64(), timeout.as_secs_f64(),
+                        );
+                        true
+                    } else {
+                        false
+                    }
                 }
-                continue;
-            }
-            if idle >= timeout {
-                tracing::info!(
-                    "Reaping session {} → {} (idle {:.1}s, timeout {:.1}s, connected {:.1}s)",
-                    entry.key(),
-                    entry.value().backend_name,
-                    idle.as_secs_f64(),
-                    timeout.as_secs_f64(),
-                    now.duration_since(entry.value().connected_at).as_secs_f64(),
-                );
+                ref p => {
+                    if p.is_expired() {
+                        tracing::info!(
+                            "Reaping expired {} session {} → {}",
+                            p.label(), entry.key(), session.backend_name,
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if should_reap {
                 to_remove.push(*entry.key());
             }
         }
