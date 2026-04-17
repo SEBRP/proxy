@@ -220,7 +220,7 @@ fn draw_mappings(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
         .map(|m| {
             let (kind_text, kind_color) = match m.kind {
                 MappingKind::Session => ("session", Color::Green),
-                MappingKind::Triage => ("triage", Color::Yellow),
+                MappingKind::Cached => ("cached", Color::Yellow),
             };
             let age = shared_tui::format_duration(m.age.as_secs());
             Row::new(vec![

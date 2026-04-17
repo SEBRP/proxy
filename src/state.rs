@@ -139,14 +139,6 @@ impl ProxyState {
         self.servers.iter().next().map(|r| r.clone())
     }
 
-    /// First known server with at least one free slot.
-    pub fn first_server_with_slots(&self) -> Option<BackendServerInfo> {
-        self.servers
-            .iter()
-            .find(|r| r.free_slots() > 0)
-            .map(|r| r.clone())
-    }
-
     pub fn has_servers(&self) -> bool {
         !self.servers.is_empty()
     }
