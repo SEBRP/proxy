@@ -8,21 +8,21 @@ Result: the client's Steam client library sees a completed connection to the pro
 
 ## Current-state recap
 
-- [proxy.rs:212-404](src/proxy.rs#L212-L404) — `relay_worker`: on unknown source + `A2S_GETCHALLENGE`, calls `resolve_backend()` (no SteamID yet), then `create_session()` which forwards the packet verbatim to the backend.
-- [proxy.rs:616-617](src/proxy.rs#L616-L617) — backend sees the raw `A2S_GETCHALLENGE` and replies with its own `S2C_CHALLENGE` (backend's SteamID).
-- [proxy.rs:459-498](src/proxy.rs#L459-L498) — SteamID is extracted from `C2S_CONNECT` **after** the session already exists, used only for mid-flight redirect via [relay.rs:96-121](src/relay.rs#L96-L121).
-- [routing.rs:144-194](src/routing.rs#L144-L194) — `resolve_backend` uses TransferIntent → triage → permanent SteamID → default → fallback. Triage is IP-keyed with 10 s TTL.
-- [transfer.rs:99-115](src/transfer.rs#L99-L115) — `build_retry_command` is a **channel packet** containing `NET_StringCmd("retry")`. Only works inside an established netchannel (needs captured channel challenge, seq/ack).
-- [packet_builder.rs:65-83](src/protocol/packet_builder.rs#L65-L83) — `build_s2c_challenge` already exists, already carries the proxy's SteamID.
-- [steam_auth.rs:114-116](src/steam_auth.rs#L114-L116) — proxy's persistent SteamID is available via `SteamAuthHandle::steam_id()`.
-- [packet.rs:115](src/protocol/packet.rs#L115) — `extract_steam_id_64_from_packet` already parses the auth ticket out of `C2S_CONNECT`.
-- [routing.rs:82-106](src/routing.rs#L82-L106) — triage map already keyed by IP. **This is the cache we want to reuse as "known SteamID for this IP"**.
+- [proxy/handlers.rs:155](src/proxy/handlers.rs#L155) — `create_session()`: on unknown source + `A2S_GETCHALLENGE`, calls `resolve_backend()` (no SteamID yet), then forwards the packet verbatim to the backend.
+- Backend sees the raw `A2S_GETCHALLENGE` and replies with its own `S2C_CHALLENGE` (backend's SteamID).
+- [proxy/handlers.rs:79-100](src/proxy/handlers.rs#L79-L100) — SteamID is extracted from `C2S_CONNECT` **after** the session already exists, used only for mid-flight redirect via [relay.rs:98-137](src/relay.rs#L98-L137).
+- [routing.rs:148](src/routing.rs#L148) — `resolve_backend` uses TransferIntent → KnownPlayerRule → default → reject. Known-players map is IP-keyed with 2h TTL after disconnect.
+- [protocol/packet_builder.rs:154](src/protocol/packet_builder.rs#L154) — `build_retry_command` is a **channel packet** containing `NET_StringCmd("retry")`. Only works inside an established netchannel (needs captured channel challenge, seq/ack).
+- [protocol/packet_builder.rs:65](src/protocol/packet_builder.rs#L65) — `build_s2c_challenge` already exists, already carries the proxy's SteamID.
+- [steam_auth.rs:114](src/steam_auth.rs#L114) — proxy's persistent SteamID is available via `SteamAuthHandle::steam_id()`.
+- [protocol/packet.rs:372](src/protocol/packet.rs#L372) — `extract_steam_id_64_from_packet` already parses the auth ticket out of `C2S_CONNECT`.
+- [routing.rs:82](src/routing.rs#L82) — `insert_known_player(ip, steam_id)` caches the IP→SteamID mapping. **This is the cache the fast path uses**.
 
 ## Architecture of the new flow
 
 ### Fast path (IP is known)
 
-`A2S_GETCHALLENGE` from an IP that has a recent triage entry → skip proxy-side handshake, call `resolve_backend()` with the known SteamID → `create_session()` → forward to the right backend immediately. Password injection on `C2S_CONNECT` still happens in `handle_known_client`.
+`A2S_GETCHALLENGE` from an IP that has a known-player entry → skip proxy-side handshake, call `resolve_backend()` with the known SteamID → `create_session()` → forward to the right backend immediately. Password injection on `C2S_CONNECT` still happens in `handle_known_client`.
 
 ### Slow path (IP is unknown)
 
@@ -33,7 +33,7 @@ Result: the client's Steam client library sees a completed connection to the pro
 2. **`C2S_CONNECT` arrives from that IP.**
    - Validate it matches a pending pre-auth entry (server_challenge echo).
    - Parse `SteamID64` from the auth ticket via `extract_steam_id_64_from_packet`.
-   - Insert into `routing.triage` so the next step resolves correctly.
+   - Insert into `routing.insert_known_player()` so the next step resolves correctly.
    - Call `resolve_backend()` with the SteamID populated → pick the backend.
    - If reject (offline/full): same reject-popup flow as today (pending_challenges path).
    - Otherwise: proceed to step 3.
@@ -50,14 +50,14 @@ Result: the client's Steam client library sees a completed connection to the pro
 
 5. **Remember the routing decision.**
    - Set a `transfer_intent` for the client IP → chosen backend, with a TTL long enough (~30 s) to survive the full reconnect cycle.
-   - Insert the SteamID into the triage map so the next `A2S_GETCHALLENGE` from the same IP takes the fast path.
+   - Insert the SteamID into the known-players map so the next `A2S_GETCHALLENGE` from the same IP takes the fast path.
 
 6. **Client disconnects, reconnects to proxy with a fresh `A2S_GETCHALLENGE`.**
-   - This is now the "fast path": triage populated, transfer_intent set → `resolve_backend()` returns the target backend directly → normal session created, forwarded to backend, password injected as today.
+   - This is now the "fast path": known-player entry populated, transfer_intent set → `resolve_backend()` returns the target backend directly → normal session created, forwarded to backend, password injected as today.
 
 ### Why the retry points back at the proxy, not the backend
 
-If the retry tells the client to connect to the **proxy's** address (not the backend's), the client reconnects to the proxy. The triage map ensures the proxy knows which backend to route to. The backend never sees the retry address; it just receives a forwarded session from the proxy. This preserves all existing proxy features (password injection, VAC, routing rules, etc.).
+If the retry tells the client to connect to the **proxy's** address (not the backend's), the client reconnects to the proxy. The known-players map ensures the proxy knows which backend to route to. The backend never sees the retry address; it just receives a forwarded session from the proxy. This preserves all existing proxy features (password injection, VAC, routing rules, etc.).
 
 If `retry` without an argument works (client reconnects to whoever it was just talking to), that's also fine — same outcome.
 
@@ -65,7 +65,7 @@ If `retry` without an argument works (client reconnects to whoever it was just t
 
 ### 1. New pending pre-auth map in `Proxy`
 
-[proxy.rs](src/proxy.rs): add a new field alongside `pending_challenges`:
+[proxy/rejection.rs](src/proxy/rejection.rs): add a new field alongside the existing `pending_challenges` `DashMap` in `RejectionHandler`, or introduce a parallel `PendingPreAuth` map in `proxy/mod.rs`:
 
 ```rust
 type PendingPreAuth = Arc<DashMap<IpAddr, PreAuthEntry>>;
@@ -92,13 +92,13 @@ Used to correlate `A2S_GETCHALLENGE` → `C2S_CONNECT` without creating a backen
 
 **Spike first**; pick one.
 
-### 4. `relay_worker` rewrite — slow-path branch for unknown IPs
+### 4. Worker handler rewrite — slow-path branch for unknown IPs
 
-In [proxy.rs:285](src/proxy.rs#L285) where `A2S_GETCHALLENGE` currently falls through to session creation:
+In [proxy/handlers.rs](src/proxy/handlers.rs) where `A2S_GETCHALLENGE` on an unknown source calls `create_session()`:
 
 ```rust
 Packet::Oob(OobType::A2sGetChallenge) => {
-    if routing.get_triage(&src_addr.ip()).is_some() {
+    if routing.get_known_player(&src_addr.ip()).is_some() {
         // fast path: fall through to existing create_session flow
     } else {
         // slow path: proxy terminates handshake
@@ -108,7 +108,7 @@ Packet::Oob(OobType::A2sGetChallenge) => {
 }
 ```
 
-Extend the `C2S_CONNECT` unknown-source branch ([proxy.rs:288-308](src/proxy.rs#L288-L308)) to also handle the pre-auth case:
+Extend the `C2S_CONNECT` unknown-source branch in [proxy/handlers.rs](src/proxy/handlers.rs) to also handle the pre-auth case:
 
 ```rust
 Packet::Oob(OobType::C2sConnect) => {
@@ -128,7 +128,7 @@ Packet::Oob(OobType::C2sConnect) => {
 
 New helper:
 
-- Generate server_challenge (reuse the XOR trick from [proxy.rs:356-362](src/proxy.rs#L356-L362)).
+- Generate server_challenge (reuse the XOR trick from [proxy/rejection.rs:104-111](src/proxy/rejection.rs#L104-L111) — `RejectionHandler::gen_challenge`).
 - Build `S2C_CHALLENGE` with `steam_auth.steam_id()`.
 - Insert `PreAuthEntry` into `pending_preauth` map.
 - Send.
@@ -139,10 +139,10 @@ New helper:
 
 - Verify echoed server_challenge matches pending entry.
 - Parse SteamID from ticket. On failure: drop (or fall back to normal create_session).
-- Routing decision: `routing.insert_triage(ip, steam_id)` + call `resolve_backend` with the now-populated triage. Handle offline/full reject cases.
+- Routing decision: `routing.insert_known_player(ip, steam_id)` + call `resolve_backend` with the now-populated known-player entry. Handle offline/full reject cases.
 - Send `S2C_CONNECTION`.
 - Send OOB retry.
-- Keep the triage entry; it'll be consumed by the fast path on reconnect.
+- Keep the known-player entry; it'll be consumed by the fast path on reconnect.
 - Remove from `pending_preauth`.
 - Bump metrics: `preauth_handshakes_total{result="ok|reject_full|reject_offline|bad_ticket"}`.
 
@@ -152,11 +152,11 @@ New helper:
 
 ### 8. Fast-path short-circuit
 
-In `create_session` / the `A2S_GETCHALLENGE` branch: when triage has a SteamID, forward the packet to the backend as today — nothing else changes. The backend generates its own `S2C_CHALLENGE` with its own SteamID; the client already has the proxy in its Recently Played from the first handshake.
+In `create_session` / the `A2S_GETCHALLENGE` branch: when the known-players map has a SteamID, forward the packet to the backend as today — nothing else changes. The backend generates its own `S2C_CHALLENGE` with its own SteamID; the client already has the proxy in its Recently Played from the first handshake.
 
 ### 9. Cleanup task
 
-In the periodic cleanup job at [proxy.rs:124-143](src/proxy.rs#L124-L143), add `pending_preauth.retain(...)` with the pre-auth TTL.
+In the periodic cleanup task at [proxy/mod.rs:104-130](src/proxy/mod.rs#L104-L130), add `pending_preauth.retain(...)` with the pre-auth TTL alongside the existing `rejection_cleanup.cleanup()` call.
 
 ### 10. Metrics & TUI
 
@@ -179,7 +179,7 @@ In the periodic cleanup job at [proxy.rs:124-143](src/proxy.rs#L124-L143), add `
 - **Handshake latency**: adds one full RTT to the first-ever connect from any client IP. Acceptable; users see one extra "Connecting…" flicker.
 - **Edge case — client abandons mid-handshake**: pending_preauth entry expires after TTL. No leaked state.
 - **Edge case — client IP changes**: treated as a new client, runs the slow path again. Fine.
-- **Edge case — client behind CGNAT with multiple users**: triage entries from user A pollute routing for user B. Already a problem today. No regression.
+- **Edge case — client behind CGNAT with multiple users**: known-player entries from user A pollute routing for user B. Already a problem today. No regression.
 - **GSLT session conflict**: unchanged — proxy uses its own GSLT, backends use theirs.
 
 ## Suggested implementation order
@@ -187,7 +187,7 @@ In the periodic cleanup job at [proxy.rs:124-143](src/proxy.rs#L124-L143), add `
 1. Spike the `S2C_CONNECTION` + OOB retry question in a throwaway binary. Verify Recently Played. **Blocking decision point.**
 2. Add `build_s2c_connection()` and `build_oob_redirect()` (or equivalent) to `packet_builder.rs`.
 3. Add `PendingPreAuth` map + helpers to `Proxy`.
-4. Split `A2S_GETCHALLENGE` handling: fast path (triage populated) vs. slow path (pre-auth).
+4. Split `A2S_GETCHALLENGE` handling: fast path (known-player populated) vs. slow path (pre-auth).
 5. Extend `C2S_CONNECT` unknown-source handling to recognize pre-auth.
 6. Bump `TRIAGE_TTL` or add a longer TTL for pre-auth-resolved entries.
 7. Metrics + TUI + cleanup task.
@@ -208,9 +208,9 @@ When `steam_auth` is configured and `SteamAuthHandle::steam_id()` returns non-ze
 
 ### TUI task 2 — Show the IP → SteamID routing-decision map
 
-Expose the triage map (and/or the permanent SteamID map) from [routing.rs:62-127](src/routing.rs#L62-L127) as a dedicated TUI panel.
+Expose the known-players map from [routing.rs](src/routing.rs) as a dedicated TUI panel.
 
-- Columns: `Client IP | SteamID64 | Age | Source (triage / permanent)`.
+- Columns: `Client IP | SteamID64 | Age | Source (session / cached)`.
 - Data source: add `RoutingState::snapshot()` returning a `Vec<(IpAddr, u64, Duration, Source)>`.
 - Render: new panel or tab in [tui/render.rs](src/tui/render.rs) / [tui/app.rs](src/tui/app.rs).
 - Useful for confirming that the first-connect handshake is correctly populating entries and that subsequent connects are taking the fast path.
@@ -273,13 +273,13 @@ offset  size  field                       value / meaning
  32     7     cookie ("000000\0")         SRCDS default; client just checks it's present
 ```
 
-Total: 39 bytes. This is exactly what `build_s2c_challenge(server_challenge, client_challenge, steam_id)` produces today. The offline/full reject paths at [proxy.rs:365-368](src/proxy.rs#L365-L368) and [proxy.rs:392-395](src/proxy.rs#L392-L395) already call it with `steam_auth.steam_id()` — meaning the challenge-issuing side for pre-auth **does not need new packet-building code**. We reuse this function.
+Total: 39 bytes. This is exactly what `build_s2c_challenge(server_challenge, client_challenge, steam_id)` produces today. The offline/full reject paths in [proxy/rejection.rs](src/proxy/rejection.rs) already call it with `steam_auth.steam_id()` — meaning the challenge-issuing side for pre-auth **does not need new packet-building code**. We reuse this function.
 
 ### 4. Generating `server_challenge`
 
 On real SRCDS, `server_challenge` is an opaque random number that the server stores and later verifies when `C2S_CONNECT` echoes it back. The server uses a short-lived challenge cache keyed by client address.
 
-The proxy already generates one on its reject paths at [proxy.rs:356-362](src/proxy.rs#L356-L362):
+The proxy already generates one via [proxy/rejection.rs:104-111](src/proxy/rejection.rs#L104-L111) — `RejectionHandler::gen_challenge`:
 
 ```rust
 let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().subsec_nanos();
@@ -368,7 +368,7 @@ When the client executes `retry`:
 2. Re-resolves the server address (still the proxy's address — `retry` with no args means "same server").
 3. `CBaseClientState::Connect(same_addr)` — starts a fresh handshake from `A2S_GETCHALLENGE`.
 4. Importantly, it **generates a new Steam auth ticket** for the server's SteamID. Since the server SteamID is still the proxy's at this point (client hasn't talked to the backend yet), the ticket is bound to the proxy.
-5. This new `A2S_GETCHALLENGE` arrives at the proxy. The IP is now in `routing.triage` (populated during step 2 of the slow path), so the **fast path** triggers: `resolve_backend()` returns the chosen backend, `create_session()` forwards the challenge to the backend.
+5. This new `A2S_GETCHALLENGE` arrives at the proxy. The IP is now in `known-players map` (populated during step 2 of the slow path), so the **fast path** triggers: `resolve_backend()` returns the chosen backend, `create_session()` forwards the challenge to the backend.
 6. The backend replies with *its* `S2C_CHALLENGE` (backend's SteamID).
 7. The client receives that challenge and generates **another** auth ticket, this time bound to the backend's SteamID. This is the ticket the backend validates.
 
@@ -400,7 +400,7 @@ This is effectively "implement a fake SRCDS in the proxy". Not feasible within t
 
 The cheap "bounce at CONNECTED" termination approach (sections 1-8) is dead. **But** two observations reopen the plan:
 
-1. **One-time registration is sufficient**. Recently Played entries persist indefinitely in Steam — users still see servers from years back. So the expensive "get the client to SIGNONSTATE_FULL" ceremony only has to run **once per client IP**. After that, the triage cache takes over and every subsequent connect goes directly to the backend via the existing fast path.
+1. **One-time registration is sufficient**. Recently Played entries persist indefinitely in Steam — users still see servers from years back. So the expensive "get the client to SIGNONSTATE_FULL" ceremony only has to run **once per client IP**. After that, the known-players cache takes over and every subsequent connect goes directly to the backend via the existing fast path.
 2. **Workshop download can be skipped entirely**. GMod uses the `downloadables` string table for workshop addons. A server that creates the table empty tells the client "nothing to download", collapsing the signon phase from minutes to sub-second.
 
 A follow-up research pass (see section 11) confirmed that a minimal fake SRCDS that drives a GMod client all the way to `SIGNONSTATE_FULL` is tractable — roughly 1500-2500 lines of new Rust code, dominated by a reliable-subchannel implementation and bitbuf writers. The protocol shortcuts that make it cheap:
@@ -410,13 +410,13 @@ A follow-up research pass (see section 11) confirmed that a minimal fake SRCDS t
 - All engine string tables can be created **empty** (including `downloadables` → no workshop).
 - `svc_GameEventList` can be empty.
 - The transition to FULL is triggered by one `svc_PacketEntities(is_delta=false, updated_entries=0)` after the client acks PRESPAWN.
-- Then `NET_StringCmd("retry")` cleanly bounces the client back to the proxy address, where the triage cache routes it to the real backend.
+- Then `NET_StringCmd("retry")` cleanly bounces the client back to the proxy address, where the known-players cache routes it to the real backend.
 
 ### 9c. Revised plan: one-shot signon registrar
 
 **Goal**: on a client IP's *first* connect, the proxy runs a full fake signon to `SIGNONSTATE_FULL`, letting Steam write a Recently Played entry with the proxy's SteamID and hostname. Then issues `retry` to bounce the client to the correct backend. On all subsequent connects from that IP, the existing fast path handles routing directly.
 
-**Caching**: the "has this IP seen the registrar" flag should be stored long-lived (e.g. sled DB or the routing state's permanent SteamID map). One-per-IP is fine, but scoping to `(ip, steamid)` is more precise if we extract SteamID during the registrar handshake. TTL can be weeks — Steam's own Recently Played has no expiry, so re-running the registrar is only needed if Steam somehow evicts the entry.
+**Caching**: the "has this IP seen the registrar" flag should be stored long-lived (e.g. sled DB or the known-players map). One-per-IP is fine, but scoping to `(ip, steamid)` is more precise if we extract SteamID during the registrar handshake. TTL can be weeks — Steam's own Recently Played has no expiry, so re-running the registrar is only needed if Steam somehow evicts the entry.
 
 **What needs to exist**:
 
@@ -428,14 +428,14 @@ A follow-up research pass (see section 11) confirmed that a minimal fake SRCDS t
 
 4. **Signon state machine** (`registrar.rs`, new): owns a per-client registrar session. Drives state transitions CONNECTED → NEW → PRESPAWN → SPAWN → FULL by sending the right reliable messages at the right time and consuming the client's ack echoes. Times out after 10-15s if the client doesn't progress. ~300 lines.
 
-5. **Integration** (`proxy.rs` / `handle_unknown_client` / a new OOB branch):
+5. **Integration** (`proxy/handlers.rs` / new connection handler / a new OOB branch):
    - On `A2S_GETCHALLENGE` from an unknown IP, check "has-been-registered" cache.
    - If already registered → existing slow path (forward to backend).
    - If not → spin up a registrar session, respond with proxy's `S2C_CHALLENGE` (using `steam_auth.steam_id()`), handle `C2S_CONNECT`, send `S2C_CONNECTION`, then start pumping signon data.
    - On reaching FULL → mark IP as registered, send reliable `NET_StringCmd("retry")`, tear down the registrar session.
-   - Client's subsequent `A2S_GETCHALLENGE` (after retry) hits the slow path because the IP is marked registered but the triage map still has the SteamID from registrar handshake.
+   - Client's subsequent `A2S_GETCHALLENGE` (after retry) hits the slow path because the IP is marked registered but the known-players map still has the SteamID from registrar handshake.
 
-6. **Cache** (`routing.rs` addition): `registered_ips: DashMap<IpAddr, Instant>` with a long TTL (e.g. 30 days). Persisted to disk via sled so restarts don't re-run the registrar.
+6. **Cache** ([routing.rs](src/routing.rs) addition): `registered_ips: DashMap<IpAddr, Instant>` with a long TTL (e.g. 30 days). Persisted to disk via sled so restarts don't re-run the registrar.
 
 7. **Kill switch / config flag**: `[proxy].recently_played_registrar = true` so we can turn it off if it misbehaves in prod.
 
@@ -477,7 +477,7 @@ Phase 2 — **polish**:
 
 ### 9f. Open questions
 
-- **SteamID extraction during registrar**: the client sends its auth ticket in `C2S_CONNECT`. We already parse it via `extract_steam_id_64_from_packet` ([packet.rs:373-376](src/protocol/packet.rs#L373-L376)). Use this to populate `routing.triage` before issuing `retry`, so the subsequent handshake takes the fast path with a correct routing decision.
+- **SteamID extraction during registrar**: the client sends its auth ticket in `C2S_CONNECT`. We already parse it via `extract_steam_id_64_from_packet` ([packet.rs:373-376](src/protocol/packet.rs#L373-L376)). Use this to populate `known-players map` before issuing `retry`, so the subsequent handshake takes the fast path with a correct routing decision.
 - **Should the registrar cache be per-IP or per-SteamID?** Per-SteamID is more correct (the same Steam user may connect from different IPs) but the proxy doesn't know the SteamID until `C2S_CONNECT` is received, so the initial decision in `A2S_GETCHALLENGE` has to be IP-based. Solution: maintain both, key lookups on IP first, fall back to SteamID if the IP is fresh.
 - **What if the client is in the middle of a registrar session when the registrar times out?** Send the client a `NET_StringCmd("disconnect")` to cleanly tear down, then fall back to normal forwarding on their next `A2S_GETCHALLENGE`.
 - **Backend identity leak**: during the registrar, the proxy impersonates a GMod server with `"sandbox"` gamemode on `"gm_construct"`. If the user's real backend is running DarkRP on a custom map, this is visible. Mitigation: use the first available backend's actual map + gamemode (read from server list state).
@@ -509,7 +509,7 @@ The spike's goal: answer "does `S2C_CHALLENGE` → `C2S_CONNECT` → `S2C_CONNEC
 
 #### Option 1 — In-place spike in the proxy (recommended)
 
-Fastest path to an answer. Temporarily modify [proxy.rs](src/proxy.rs) behind a `[proxy].spike_preauth = true` config flag:
+Fastest path to an answer. Temporarily modify [proxy/handlers.rs](src/proxy/handlers.rs) behind a `[proxy].spike_preauth = true` config flag:
 
 1. Add the `PendingPreAuth` dashmap (bare minimum — just `HashMap<IpAddr, (i32, Instant)>`).
 2. In the `A2S_GETCHALLENGE` branch, if the spike flag is set **and** the client IP is not in a "spike_done" set: call `build_s2c_challenge` with the proxy's SteamID and respond directly. Do **not** forward to the backend. Record the server_challenge.
@@ -678,7 +678,7 @@ No public project has ever implemented "minimal fake SRCDS that gets a client to
 | `protocol/netchan.rs` — reliable subchannel state machine, fragmentation, acks | ~800-1500 lines |
 | `protocol/svc.rs` — all required `svc_*` / `NET_*` message writers | ~400 lines |
 | `registrar.rs` — per-client signon state machine orchestration | ~300 lines |
-| `proxy.rs` integration + cache lookups + config flag | ~100 lines |
+| `proxy/handlers.rs` integration + cache lookups + config flag | ~100 lines |
 | **Total new code** | **~1900-2600 lines** |
 
 The netchannel layer is the dominant cost and risk. Everything else is mechanical once bitbuf is working.
@@ -750,7 +750,7 @@ Rough probabilities:
 
 **Task 2.1 — Spike config flag.** Add `[proxy].signon_spike = true` to [server-proxy/src/config.rs](server-proxy/src/config.rs). Off by default.
 
-**Task 2.2 — Minimal reliable sender.** In [proxy.rs](server-proxy/src/proxy.rs), behind the spike flag, build ONE hardcoded channel packet with the "force signon" sequence from section 11.9: `svc_ServerInfo` + `NET_SignonState(NEW, SPAWN, FULL)` + `NET_StringCmd("retry")`. Use `out_seq=1, in_ack=0, flags=0`. Do not implement full subchannel tracking yet — just build one datagram and send it.
+**Task 2.2 — Minimal reliable sender.** In [proxy/handlers.rs](src/proxy/handlers.rs), behind the spike flag, build ONE hardcoded channel packet with the "force signon" sequence from section 11.9: `svc_ServerInfo` + `NET_SignonState(NEW, SPAWN, FULL)` + `NET_StringCmd("retry")`. Use `out_seq=1, in_ack=0, flags=0`. Do not implement full subchannel tracking yet — just build one datagram and send it.
 
 **Task 2.3 — Spike test.** Run the spike flag, connect from a GMod client, capture a PCAP, check Recently Played after.
 
@@ -774,9 +774,9 @@ Rough probabilities:
 
 **Task 4.1 — Signon state machine.** New file `server-proxy/src/registrar.rs`. Per-client `RegistrarSession` that drives the canonical flow from 11.2: CONNECTED → NEW → PRESPAWN → SPAWN → FULL → retry. 10-15s timeout. Owns a netchannel instance per client.
 
-**Task 4.2 — Persistent cache.** Extend [server-proxy/src/routing.rs](server-proxy/src/routing.rs) with `registered_ips: DashMap<IpAddr, Instant>`. Persist via sled (check if already a dependency) to `data/registered_ips.db`. 30-day TTL, periodic cleanup task.
+**Task 4.2 — Persistent cache.** Extend [src/routing.rs](src/routing.rs) with `registered_ips: DashMap<IpAddr, Instant>`. Persist via sled (check if already a dependency) to `data/registered_ips.db`. 30-day TTL, periodic cleanup task.
 
-**Task 4.3 — Proxy integration.** In [proxy.rs](server-proxy/src/proxy.rs) `handle_unknown_client`:
+**Task 4.3 — Proxy integration.** In [proxy/handlers.rs](src/proxy/handlers.rs) new-connection handler:
 
 - Check `registered_ips.contains(ip)` first.
 - If yes → existing slow path (forward to backend).
@@ -791,7 +791,7 @@ Rough probabilities:
 
 **Task 5.1 — Show proxy SteamID in TUI.** Wire `steam_auth.steam_id()` into the TUI state and render in a header panel. **~50 lines.** Completely independent of the registrar work; can be done in parallel or as a warm-up.
 
-**Task 5.2 — IP→SteamID mappings panel.** Add `RoutingState::snapshot()` returning `Vec<(IpAddr, u64, Duration, Source)>`. New TUI panel listing triage + permanent mappings with TTL. **~200 lines.** Also independent.
+**Task 5.2 — IP→SteamID mappings panel.** ~~Already implemented~~ — the Mappings panel uses `known_players_snapshot()` showing session/cached entries with TTL.
 
 ### 12.7. Phase 6 — polish
 

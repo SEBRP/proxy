@@ -101,7 +101,7 @@ impl Proxy {
             }
         });
 
-        // Periodic cleanup: rejection challenges, transfer intents, triage, cache age.
+        // Periodic cleanup: rejection challenges, transfer intents, known-player entries, cache age.
         let rejection_cleanup = self.rejection.clone();
         let sessions_cleanup = self.sessions.clone();
         let config_cleanup = self.config.clone();
@@ -115,7 +115,7 @@ impl Proxy {
                     .set(rejection_cleanup.pending_count() as f64);
                 let ttl = Duration::from_secs(config_cleanup.load().proxy.transfer_intent_ttl);
                 sessions_cleanup.expire_transfer_intents(ttl);
-                routing_cleanup.expire_triage();
+                routing_cleanup.expire_known_players();
 
                 let last_ms = state_cleanup.last_update_epoch_ms();
                 if last_ms > 0 {
