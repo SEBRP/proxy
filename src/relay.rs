@@ -5,13 +5,14 @@ use std::sync::atomic::Ordering;
 use tokio::net::UdpSocket;
 use tokio::task::JoinHandle;
 
-use crate::daemon_client::DaemonClientHandle;
+use crate::daemon::DaemonClientHandle;
+use crate::disconnect::disconnect_one;
 use crate::protocol::{
-    MAX_PACKET_SIZE, Packet, build_channel_disconnect, build_retry_command, classify,
+    MAX_PACKET_SIZE, Packet, build_retry_command, classify,
     describe_packet, hex_prefix, read_channel_challenge, read_seq, sniff_disconnect, write_seq,
 };
 use crate::routing::RoutingState;
-use crate::session::{ChannelState, SessionStore};
+use crate::session::{ChannelState, SessionPhase, SessionStore, CONNECT_DEADLINE};
 
 /// How many copies of the redirect retry packet to send (UDP loss tolerance).
 const REDIRECT_RETRY_COPIES: u32 = 3;
@@ -84,10 +85,10 @@ pub fn spawn_backend_relay(
                                 hex_prefix(pkt, 16),
                                 pkt_count,
                             );
+                            // Forward the backend's own disconnect packet verbatim, then clean up.
                             let _ = listener.send_to(pkt, client_addr).await;
                             sessions.remove(&client_addr);
-                            metrics::counter!("disconnects_total", "reason" => "backend")
-                                .increment(1);
+                            metrics::counter!("disconnects_total", "reason" => "backend").increment(1);
                             clean_exit = true;
                             break;
                         }
@@ -96,6 +97,8 @@ pub fn spawn_backend_relay(
                             let raw_seq = read_seq(pkt);
                             channel.last_backend_seq.store(raw_seq, Ordering::Release);
 
+                            // Capture the netchannel challenge from the
+                            // first packet that carries one.
                             if channel.channel_challenge.load(Ordering::Relaxed) == 0 {
                                 if let Some(chal) = read_channel_challenge(pkt) {
                                     if channel.channel_challenge.compare_exchange(
@@ -108,6 +111,7 @@ pub fn spawn_backend_relay(
                                             chal, client_addr, expected_backend,
                                         );
 
+                                        // Check if this client needs a redirect (routing mismatch).
                                         if channel.needs_redirect.load(Ordering::Acquire) {
                                             let target = channel.redirect_target.lock().unwrap().take();
                                             channel.needs_redirect.store(false, Ordering::Release);
@@ -138,34 +142,48 @@ pub fn spawn_backend_relay(
                                 }
                             }
 
+                            // Report client connect to the daemon once we see
+                            // the first channel packet and have a SteamID.
+                            // Decoupled from challenge capture — the challenge
+                            // flag may not be present on early packets.
                             if !channel.connect_reported.load(Ordering::Acquire) {
                                 let sid = channel.steam_id_64.load(Ordering::Acquire);
-                                if sid != 0 && channel.connect_reported.compare_exchange(
-                                    false, true,
-                                    Ordering::Release,
-                                    Ordering::Relaxed,
-                                ).is_ok() {
-                                    let c2p = sessions
-                                        .get_session(&client_addr)
-                                        .map(|s| s.connected_at.elapsed().as_secs_f64());
-                                    if let Some(secs) = c2p {
-                                        metrics::histogram!("connect_to_play_seconds").record(secs);
-                                    }
+                                if sid != 0 {
+                                    let should_report =
+                                        if let Some(session) = sessions.get_session(&client_addr) {
+                                            let phase = session.phase.lock().unwrap();
+                                            matches!(*phase, SessionPhase::Connecting { .. })
+                                        } else {
+                                            false
+                                        };
 
-                                    tracing::info!(
-                                        "Client {} connected: SteamID {} → {} (reporting to daemon)",
-                                        client_addr, sid, backend_name,
-                                    );
-                                    routing.insert_steam_id(client_addr, sid);
-                                    routing.remove_triage(&client_addr.ip());
+                                    if should_report {
+                                        let c2p = sessions
+                                            .get_session(&client_addr)
+                                            .map(|s| s.connected_at.elapsed().as_secs_f64());
+                                        if let Some(secs) = c2p {
+                                            metrics::histogram!("connect_to_play_seconds").record(secs);
+                                        }
 
-                                    if let Some(ref dc) = daemon_client {
-                                        dc.report_client_connect(
-                                            &sid.to_string(),
-                                            &client_addr.ip().to_string(),
-                                            client_addr.port() as u32,
-                                            &backend_name,
+                                        tracing::info!(
+                                            "Client {} connected: SteamID {} → {} (reporting to daemon)",
+                                            client_addr, sid, backend_name,
                                         );
+                                        routing.insert_steam_id(client_addr, sid);
+                                        routing.remove_triage(&client_addr.ip());
+
+                                        if let Some(session) = sessions.get_session(&client_addr) {
+                                            session.transition(SessionPhase::Active);
+                                        }
+
+                                        if let Some(ref dc) = daemon_client {
+                                            dc.report_client_connect(
+                                                &sid.to_string(),
+                                                &client_addr.ip().to_string(),
+                                                client_addr.port() as u32,
+                                                &backend_name,
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -204,14 +222,15 @@ pub fn spawn_backend_relay(
             }
 
             if !clean_exit && sessions.contains(&client_addr) {
-                send_disconnect_and_cleanup(
-                    &sessions, &listener, &backend_socket,
-                    client_addr, expected_backend,
-                    channel.last_backend_seq.load(Ordering::Relaxed),
-                    channel.channel_challenge.load(Ordering::Relaxed),
-                    "Connection to backend lost",
-                    "relay_error",
-                ).await;
+                let out_seq = channel.last_backend_seq.load(Ordering::Relaxed).wrapping_add(1);
+                let chal = channel.channel_challenge.load(Ordering::Relaxed);
+                let reason = "Connection to backend lost";
+                let client_pkt = build_channel_disconnect(out_seq, 0, reason, chal);
+                let backend_pkt = build_channel_disconnect(out_seq, 0, reason, chal);
+                let _ = listener.send_to(&client_pkt, client_addr).await;
+                let _ = backend_socket.send_to(&backend_pkt, expected_backend).await;
+                sessions.remove(&client_addr);
+                metrics::counter!("disconnects_total", "reason" => "relay_error").increment(1);
             }
 
             tracing::debug!(
@@ -229,14 +248,15 @@ pub fn spawn_backend_relay(
             tracing::error!("Relay task for {} panicked: {}", client_addr, msg);
             metrics::counter!("relay_panics_total").increment(1);
             if sessions.contains(&client_addr) {
-                send_disconnect_and_cleanup(
-                    &sessions, &listener, &backend_socket,
-                    client_addr, expected_backend,
-                    channel.last_backend_seq.load(Ordering::Relaxed),
-                    channel.channel_challenge.load(Ordering::Relaxed),
-                    "Internal proxy error",
-                    "relay_panic",
-                ).await;
+                let out_seq = channel.last_backend_seq.load(Ordering::Relaxed).wrapping_add(1);
+                let chal = channel.channel_challenge.load(Ordering::Relaxed);
+                let reason = "Internal proxy error";
+                let client_pkt = build_channel_disconnect(out_seq, 0, reason, chal);
+                let backend_pkt = build_channel_disconnect(out_seq, 0, reason, chal);
+                let _ = listener.send_to(&client_pkt, client_addr).await;
+                let _ = backend_socket.send_to(&backend_pkt, expected_backend).await;
+                sessions.remove(&client_addr);
+                metrics::counter!("disconnects_total", "reason" => "relay_panic").increment(1);
             }
         }
     })

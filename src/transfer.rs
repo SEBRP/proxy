@@ -7,7 +7,7 @@ use tokio::net::UdpSocket;
 use tracing::{debug, info, warn};
 
 use crate::protocol::build_retry_command;
-use crate::proxy_state::ProxyState;
+use crate::state::ProxyState;
 use crate::session::SessionStore;
 
 /// How many copies of the retry packet to send (UDP loss tolerance).
