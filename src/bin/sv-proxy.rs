@@ -1,21 +1,17 @@
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use std::io::IsTerminal;
 
 use anyhow::Result;
 use arc_swap::ArcSwap;
-use tokio::net::UdpSocket;
 use tracing::info;
 
 use multi_server_common::log_buffer::LogBuffer;
 use multi_server_common::{metrics_init, tracing_init};
 use sv_proxy::ProxyState;
+use sv_proxy::app::{shutdown_all_clients, shutdown_signal, spawn_config_reloader, spawn_reaper};
 use sv_proxy::config::Config;
-use sv_proxy::daemon_client::spawn_daemon_client;
-use sv_proxy::protocol::build_channel_disconnect;
+use sv_proxy::daemon::spawn_daemon_client;
 use sv_proxy::proxy::Proxy;
 use sv_proxy::session::SessionStore;
 use sv_proxy::steam_auth;
@@ -62,8 +58,6 @@ async fn main() -> Result<()> {
         info!("Prometheus metrics on http://{}/metrics", bound);
     }
 
-    // Record process start time for uptime calculation in Prometheus
-    // (uptime = current_time - process_start_time_seconds).
     metrics::gauge!("process_start_time_seconds").set(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -86,44 +80,8 @@ async fn main() -> Result<()> {
     sessions.set_routing(proxy.routing());
     let listener = proxy.listener();
 
-    // Reaper: periodically expire idle sessions and notify both sides.
-    let reaper_sessions = sessions.clone();
-    let reaper_config = config.clone();
-    let reaper_listener = listener.clone();
-    let _reaper_handle = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(10));
-        loop {
-            interval.tick().await;
-            let cfg = reaper_config.load();
-            let timeout = Duration::from_secs(cfg.proxy.session_timeout);
-            let transfer_timeout = Duration::from_secs(cfg.proxy.transfer_intent_ttl);
-            let expired = reaper_sessions.expire_inactive(timeout, transfer_timeout);
-            if !expired.is_empty() {
-                tracing::info!("Reaped {} inactive session(s)", expired.len());
-                metrics::counter!("sessions_reaped_total").increment(expired.len() as u64);
-                for (client_addr, session) in &expired {
-                    let out_seq = session
-                        .channel.last_backend_seq
-                        .load(Ordering::Relaxed)
-                        .wrapping_add(1);
-                    let in_ack = session.channel.last_client_seq.load(Ordering::Relaxed);
-                    let chal = session.channel.channel_challenge.load(Ordering::Relaxed);
-                    // Notify client
-                    let pkt = build_channel_disconnect(out_seq, in_ack, "Timed out", chal);
-                    let _ = reaper_listener.send_to(&pkt, *client_addr).await;
+    let _reaper = spawn_reaper(sessions.clone(), config.clone(), listener.clone());
 
-                    // Notify backend
-                    let backend_pkt = build_channel_disconnect(out_seq, 0, "Client timed out", chal);
-                    let _ = session
-                        .backend_socket
-                        .send_to(&backend_pkt, session.backend_addr)
-                        .await;
-                }
-            }
-        }
-    });
-
-    // Start Steam Game Server registration if configured.
     let steam_handle = steam_auth::spawn_steam_auth(config.clone(), listener.clone());
     if let Some(ref sh) = steam_handle {
         info!("Steam auth enabled — proxy will appear in the server browser");
@@ -151,12 +109,7 @@ async fn main() -> Result<()> {
             }
         });
 
-        let mut app = App::new(
-            config.clone(),
-            sessions.clone(),
-            log_buffer,
-            state.clone(),
-        );
+        let mut app = App::new(config.clone(), sessions.clone(), log_buffer, state.clone());
         app.set_transfer_engine(transfer_engine);
         app.set_listener(listener.clone());
         if let Some(ref sh) = steam_handle {
@@ -181,87 +134,8 @@ async fn main() -> Result<()> {
         }
     }
 
-    disconnect_all_clients(&sessions, &listener, "Proxy shutting down").await;
+    shutdown_all_clients(&sessions, &listener).await;
     info!("Shutdown complete.");
 
     Ok(())
 }
-
-fn spawn_config_reloader(path: PathBuf, config: Arc<ArcSwap<Config>>) {
-    #[cfg(unix)]
-    {
-        tokio::spawn(async move {
-            let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
-                .expect("Failed to register SIGHUP handler");
-
-            loop {
-                sighup.recv().await;
-                match Config::hot_reload(&path, &config) {
-                    Ok(()) => {
-                        metrics::counter!("config_reloads_total", "result" => "ok").increment(1);
-                        tracing::info!("Config reloaded from {:?}", path);
-                    }
-                    Err(e) => {
-                        metrics::counter!("config_reloads_total", "result" => "error").increment(1);
-                        tracing::error!("Config reload failed (keeping old config): {}", e);
-                    }
-                }
-            }
-        });
-    }
-
-    #[cfg(not(unix))]
-    {
-        let _ = (path, config);
-    }
-}
-
-async fn shutdown_signal() {
-    use tokio::signal;
-
-    #[cfg(unix)]
-    {
-        let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate()).unwrap();
-        tokio::select! {
-            _ = signal::ctrl_c() => {}
-            _ = sigterm.recv() => {}
-        }
-    }
-
-    #[cfg(not(unix))]
-    {
-        signal::ctrl_c().await.ok();
-    }
-}
-
-async fn disconnect_all_clients(sessions: &SessionStore, listener: &Arc<UdpSocket>, reason: &str) {
-    let clients = sessions.all_client_addrs();
-    if clients.is_empty() {
-        return;
-    }
-    info!("Disconnecting {} client(s): {}", clients.len(), reason);
-
-    for client_addr in &clients {
-        if let Some(session) = sessions.get_session(client_addr) {
-            let out_seq = session
-                .channel.last_backend_seq
-                .load(Ordering::Relaxed)
-                .wrapping_add(1);
-            let in_ack = session.channel.last_client_seq.load(Ordering::Relaxed);
-            let chal = session.channel.channel_challenge.load(Ordering::Relaxed);
-            // Notify client
-            let pkt = build_channel_disconnect(out_seq, in_ack, reason, chal);
-            let _ = listener.send_to(&pkt, *client_addr).await;
-
-            // Notify backend so it frees the player slot immediately.
-            let backend_socket = session.backend_socket.clone();
-            let backend_addr = session.backend_addr;
-            drop(session);
-            let backend_pkt = build_channel_disconnect(out_seq, 0, reason, chal);
-            let _ = backend_socket.send_to(&backend_pkt, backend_addr).await;
-        }
-        sessions.remove(client_addr);
-        metrics::counter!("disconnects_total", "reason" => "shutdown").increment(1);
-    }
-}
-

@@ -1,6 +1,6 @@
+mod bits;
 mod packet;
 mod packet_builder;
-mod seq;
 mod types;
 
 // Re-export public API explicitly so the module surface is clear.
@@ -15,7 +15,7 @@ pub use packet_builder::{
     build_retry_command, build_s2c_challenge, extract_connect_challenge,
     extract_getchallenge_client_challenge,
 };
-pub use seq::{BitWriter, read_channel_challenge};
+pub use bits::{BitWriter, read_channel_challenge};
 pub use types::{
     CONNECT_STRINGS_OFFSET, EDF_PORT, MAX_PACKET_SIZE, NETMSG_TYPE_BITS, NetMessage, OOB_HEADER,
     OobType, Packet, PacketFlags, S2C_MAGICVERSION, SPLIT_HEADER,
