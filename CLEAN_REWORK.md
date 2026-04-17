@@ -594,6 +594,22 @@ Some metrics have inconsistent naming. Standardize to `{subsystem}_{name}_{unit}
 | `rejection_total{reason}` | counter | All rejection reasons unified: `offline`, `full`, `proxy_full`, `rate_limited` |
 | `session_transfer_reconnect_total` | counter | Successful transfer reconnects (currently `transfer_reconnects_total`) |
 | `relay_worker_active` | gauge | Number of active relay workers |
+| `session_phase_total{phase}` | gauge | Live count of sessions per `SessionPhase` variant (`handshaking`, `connecting`, `pending_redirect`, `active`, `transferring`) |
+| `handshake_challenge_pending` | gauge | Current depth of `RejectionHandler`'s pending challenge map — spike indicates challenge flood / amplification attempt |
+| `query_socket_errors_total` | counter | Per-worker query send/recv failures — would have surfaced the contention bug as an observable signal |
+| `session_phase_transitions_total{from,to}` | counter | State machine transition rate — detects abnormal flows (e.g. `connecting→handshaking` should never occur) |
+
+#### Implementation note
+
+`session_phase_total{phase}` is updated on every phase transition, not via polling. In `SessionPhase`'s transition helpers:
+
+```rust
+// decrement old phase, increment new phase
+metrics::gauge!("session_phase_total", "phase" => old.label()).decrement(1.0);
+metrics::gauge!("session_phase_total", "phase" => new.label()).increment(1.0);
+```
+
+`session_phase_transitions_total{from,to}` fires in the same transition helper, giving a complete audit trail of state machine activity.
 
 ---
 
@@ -604,6 +620,9 @@ Update panel queries to match renamed metrics. Add panels for:
 - **Rejection breakdown**: stacked bar by reason (`offline`, `full`, `proxy_full`, `rate_limited`)
 - **Transfer success rate**: `transfer_total{result="retry_sent"}` vs `session_transfer_reconnect_total`
 - **Worker utilization**: packets/s per worker (if worker ID label added)
+- **Session phase breakdown**: stacked gauge of `session_phase_total{phase}` — immediately shows sessions stuck in non-`active` states
+- **Challenge pending depth**: `handshake_challenge_pending` — alert threshold for flood detection
+- **Abnormal transitions**: rate of `session_phase_transitions_total` for illegal `{from,to}` pairs
 
 ---
 

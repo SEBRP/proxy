@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 
-use crate::proxy_state::{BackendServerInfo, ProxyState};
+use crate::state::{BackendServerInfo, ProxyState};
 use crate::session::SessionStore;
 
 /// How long a triage entry survives before being discarded.
@@ -230,7 +230,7 @@ fn find_rule_target(steam_id: u64, state: &ProxyState) -> Option<BackendServerIn
     let steam_id_str = steam_id.to_string();
 
     // Find the highest-priority matching rule.
-    let mut best: Option<&crate::proxy_state::RoutingRuleEntry> = None;
+    let mut best: Option<&crate::state::RoutingRuleEntry> = None;
     for rule in rules.iter() {
         if rule.steam_id_64 == steam_id_str {
             match best {
