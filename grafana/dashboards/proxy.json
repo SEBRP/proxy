@@ -54,7 +54,7 @@
         "name": "server",
         "type": "query",
         "datasource": { "type": "prometheus", "uid": "${datasource}" },
-        "query": "label_values(sessions_created_total, server)",
+        "query": "label_values(sessions_created_total{instance=~\"$instance\"}, server)",
         "refresh": 2,
         "includeAll": true,
         "multi": true,
@@ -101,7 +101,7 @@
       },
       "options": { "graphMode": "area", "colorMode": "background", "textMode": "auto" },
       "targets": [
-        { "expr": "sessions_active{instance=~\"$instance\"}", "legendFormat": "Active" }
+        { "expr": "sum(sessions_active{instance=~\"$instance\"})", "legendFormat": "Active" }
       ]
     },
     {
@@ -315,16 +315,77 @@
     },
 
     {
-      "title": "Traffic",
+      "title": "Session Phases",
       "type": "row",
       "gridPos": { "h": 1, "w": 24, "x": 0, "y": 30 },
+      "collapsed": false
+    },
+    {
+      "title": "Sessions by Phase",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 31 },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 20, "lineWidth": 2, "stacking": { "mode": "normal" } },
+          "color": { "mode": "palette-classic" },
+          "unit": "short"
+        }
+      },
+      "options": { "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "expr": "sum(session_phase_total{instance=~\"$instance\", phase=\"Handshaking\"}) by (phase)", "legendFormat": "Handshaking" },
+        { "expr": "sum(session_phase_total{instance=~\"$instance\", phase=\"Connecting\"}) by (phase)", "legendFormat": "Connecting" },
+        { "expr": "sum(session_phase_total{instance=~\"$instance\", phase=\"PendingRedirect\"}) by (phase)", "legendFormat": "Pending Redirect" },
+        { "expr": "sum(session_phase_total{instance=~\"$instance\", phase=\"Active\"}) by (phase)", "legendFormat": "Active" },
+        { "expr": "sum(session_phase_total{instance=~\"$instance\", phase=\"Transferring\"}) by (phase)", "legendFormat": "Transferring" }
+      ]
+    },
+    {
+      "title": "Session Phase Transitions / min",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 31 },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 10, "lineWidth": 2 },
+          "color": { "mode": "palette-classic" },
+          "unit": "short"
+        }
+      },
+      "options": { "tooltip": { "mode": "multi" } },
+      "targets": [
+        { "expr": "increase(session_phase_transitions_total{instance=~\"$instance\"}[1m])", "legendFormat": "{{from}} → {{to}}" }
+      ]
+    },
+    {
+      "title": "Connections Rejected (Proxy Full)",
+      "type": "timeseries",
+      "datasource": { "type": "prometheus", "uid": "${datasource}" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 39 },
+      "fieldConfig": {
+        "defaults": {
+          "custom": { "fillOpacity": 20, "lineWidth": 2 },
+          "color": { "fixedColor": "dark-red", "mode": "fixed" },
+          "unit": "short"
+        }
+      },
+      "targets": [
+        { "expr": "increase(connections_rejected_full_total{instance=~\"$instance\"}[1m])", "legendFormat": "Rejected (proxy full)" }
+      ]
+    },
+
+    {
+      "title": "Traffic",
+      "type": "row",
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 47 },
       "collapsed": false
     },
     {
       "title": "Packets / sec (by direction)",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 31 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 48 },
       "fieldConfig": {
         "defaults": {
           "custom": { "fillOpacity": 15, "lineWidth": 2 },
@@ -342,7 +403,7 @@
       "title": "Throughput (by direction)",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 31 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 48 },
       "fieldConfig": {
         "defaults": {
           "custom": { "fillOpacity": 15, "lineWidth": 2 },
@@ -360,14 +421,14 @@
     {
       "title": "Queries (A2S)",
       "type": "row",
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 39 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 56 },
       "collapsed": false
     },
     {
       "title": "Queries Handled / sec (by handler)",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 40 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 57 },
       "fieldConfig": {
         "defaults": {
           "custom": { "fillOpacity": 20, "lineWidth": 2 },
@@ -383,7 +444,7 @@
       "title": "Queries Relayed / sec",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 40 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 57 },
       "fieldConfig": {
         "defaults": {
           "custom": { "fillOpacity": 20, "lineWidth": 2 },
@@ -399,14 +460,14 @@
     {
       "title": "Transfers",
       "type": "row",
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 48 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 65 },
       "collapsed": false
     },
     {
       "title": "Transfers / min (by target)",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 49 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 66 },
       "fieldConfig": {
         "defaults": {
           "custom": { "fillOpacity": 20, "lineWidth": 2, "drawStyle": "bars", "stacking": { "mode": "normal" } },
@@ -422,7 +483,7 @@
       "title": "Transfer Duration (p50 / p95 / p99)",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 49 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 66 },
       "fieldConfig": {
         "defaults": {
           "custom": { "fillOpacity": 10, "lineWidth": 2 },
@@ -440,7 +501,7 @@
       "title": "Transfer Duration Heatmap",
       "type": "heatmap",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 57 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 74 },
       "options": {
         "calculate": false,
         "yAxis": { "unit": "s" },
@@ -455,7 +516,7 @@
       "title": "Transfer Reconnects / min (by server)",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 57 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 74 },
       "fieldConfig": {
         "defaults": {
           "custom": { "fillOpacity": 20, "lineWidth": 2, "drawStyle": "bars" },
@@ -471,14 +532,14 @@
     {
       "title": "Routing & Authentication",
       "type": "row",
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 65 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 82 },
       "collapsed": false
     },
     {
       "title": "Routing Decisions / min (by method)",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 66 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 83 },
       "fieldConfig": {
         "defaults": {
           "custom": { "fillOpacity": 20, "lineWidth": 2, "drawStyle": "bars", "stacking": { "mode": "normal" } },
@@ -494,7 +555,7 @@
       "title": "SteamID Extractions / min",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 66 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 83 },
       "fieldConfig": {
         "defaults": {
           "custom": { "fillOpacity": 20, "lineWidth": 2 },
@@ -507,10 +568,10 @@
       ]
     },
     {
-      "title": "Triage Insertions / min",
+      "title": "Known Players (IP→SteamID cache)",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 74 },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 91 },
       "fieldConfig": {
         "defaults": {
           "custom": { "fillOpacity": 10, "lineWidth": 2 },
@@ -519,14 +580,14 @@
         }
       },
       "targets": [
-        { "expr": "increase(triage_insertions_total{instance=~\"$instance\"}[1m])", "legendFormat": "Triage Insertions" }
+        { "expr": "known_players{instance=~\"$instance\"}", "legendFormat": "Known Players" }
       ]
     },
     {
-      "title": "Triage Redirects / min (by target)",
+      "title": "Routing Redirects / min (by target)",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 74 },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 91 },
       "fieldConfig": {
         "defaults": {
           "custom": { "fillOpacity": 20, "lineWidth": 2, "drawStyle": "bars" },
@@ -535,14 +596,14 @@
         }
       },
       "targets": [
-        { "expr": "increase(triage_redirects_total{instance=~\"$instance\"}[1m])", "legendFormat": "{{target}}" }
+        { "expr": "increase(routing_redirects_total{instance=~\"$instance\"}[1m])", "legendFormat": "{{target}}" }
       ]
     },
     {
       "title": "Password Injections / min",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 74 },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 91 },
       "fieldConfig": {
         "defaults": {
           "custom": { "fillOpacity": 10, "lineWidth": 2 },
@@ -558,14 +619,14 @@
     {
       "title": "Latency",
       "type": "row",
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 82 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 99 },
       "collapsed": false
     },
     {
       "title": "Connect-to-Play Latency (p50 / p95 / p99)",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 83 },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 100 },
       "fieldConfig": {
         "defaults": {
           "custom": { "fillOpacity": 10, "lineWidth": 2 },
@@ -583,7 +644,7 @@
       "title": "Connect-to-Play Heatmap",
       "type": "heatmap",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 83 },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 100 },
       "options": {
         "calculate": false,
         "yAxis": { "unit": "s" },
@@ -598,14 +659,14 @@
     {
       "title": "Daemon & Infrastructure",
       "type": "row",
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 91 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 108 },
       "collapsed": false
     },
     {
       "title": "Daemon Connection Status",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 92 },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 109 },
       "fieldConfig": {
         "defaults": {
           "custom": { "fillOpacity": 30, "lineWidth": 2 },
@@ -632,7 +693,7 @@
       "title": "Daemon Reconnects / min",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 92 },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 109 },
       "fieldConfig": {
         "defaults": {
           "custom": { "fillOpacity": 20, "lineWidth": 2, "drawStyle": "bars" },
@@ -648,7 +709,7 @@
       "title": "Daemon Events / min (by type)",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 92 },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 109 },
       "fieldConfig": {
         "defaults": {
           "custom": { "fillOpacity": 20, "lineWidth": 2, "drawStyle": "bars", "stacking": { "mode": "normal" } },
@@ -664,7 +725,7 @@
       "title": "Daemon Cache Age",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 100 },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 117 },
       "fieldConfig": {
         "defaults": {
           "custom": { "fillOpacity": 10, "lineWidth": 2 },
@@ -688,7 +749,7 @@
       "title": "Config Reloads / min",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 100 },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 117 },
       "fieldConfig": {
         "defaults": {
           "custom": { "fillOpacity": 20, "lineWidth": 2, "drawStyle": "bars" },
@@ -704,7 +765,7 @@
       "title": "Relay Panics / min",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 100 },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 117 },
       "fieldConfig": {
         "defaults": {
           "custom": { "fillOpacity": 30, "lineWidth": 2, "drawStyle": "bars" },
@@ -727,14 +788,14 @@
     {
       "title": "Totals & Breakdown",
       "type": "row",
-      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 108 },
+      "gridPos": { "h": 1, "w": 24, "x": 0, "y": 125 },
       "collapsed": false
     },
     {
       "title": "Disconnect Reasons (all time)",
       "type": "barchart",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 109 },
+      "gridPos": { "h": 8, "w": 8, "x": 0, "y": 126 },
       "fieldConfig": {
         "defaults": {
           "color": { "mode": "palette-classic" }
@@ -749,7 +810,7 @@
       "title": "Routing Methods (all time)",
       "type": "barchart",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 109 },
+      "gridPos": { "h": 8, "w": 8, "x": 8, "y": 126 },
       "fieldConfig": {
         "defaults": {
           "color": { "mode": "palette-classic" }
@@ -764,7 +825,7 @@
       "title": "Sessions Per Server (all time)",
       "type": "barchart",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
-      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 109 },
+      "gridPos": { "h": 8, "w": 8, "x": 16, "y": 126 },
       "fieldConfig": {
         "defaults": {
           "color": { "mode": "palette-classic" }

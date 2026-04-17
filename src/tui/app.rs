@@ -108,8 +108,8 @@ pub struct MappingRow {
 pub enum MappingKind {
     /// Active session — stays as long as the player is connected.
     Session,
-    /// Triage entry — short-lived (10s TTL).
-    Triage,
+    /// Cached known-player entry — persists 2h after disconnect.
+    Cached,
 }
 
 /// TUI application state — refreshed every tick from live data
@@ -217,37 +217,16 @@ impl App {
         self.players
             .sort_by(|a, b| a.backend_name.cmp(&b.backend_name));
 
-        // Build IP→SteamID mappings from active sessions + triage map.
+        // Build IP→SteamID mappings from the known-players map.
         self.mappings.clear();
-        // Active sessions with known SteamIDs.
-        for p in &self.players {
-            if p.steam_id_64 != 0 {
-                self.mappings.push(MappingRow {
-                    ip: p.client_addr.ip(),
-                    steam_id_64: p.steam_id_64,
-                    age: Duration::from_secs(p.connected_secs),
-                    kind: MappingKind::Session,
-                });
-            }
-        }
-        // Triage entries (short-lived).
         if let Some(routing) = self.sessions.routing() {
-            let session_ips: std::collections::HashSet<IpAddr> = self
-                .mappings
-                .iter()
-                .filter(|m| m.kind == MappingKind::Session)
-                .map(|m| m.ip)
-                .collect();
-            for (ip, steam_id, age) in routing.triage_snapshot() {
-                // Skip triage entries that already have an active session row.
-                if !session_ips.contains(&ip) {
-                    self.mappings.push(MappingRow {
-                        ip,
-                        steam_id_64: steam_id,
-                        age,
-                        kind: MappingKind::Triage,
-                    });
-                }
+            for (ip, steam_id, age, connected) in routing.known_players_snapshot() {
+                self.mappings.push(MappingRow {
+                    ip,
+                    steam_id_64: steam_id,
+                    age,
+                    kind: if connected { MappingKind::Session } else { MappingKind::Cached },
+                });
             }
         }
         self.mappings.sort_by(|a, b| a.ip.cmp(&b.ip));

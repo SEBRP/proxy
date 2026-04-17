@@ -159,7 +159,7 @@ pub async fn run_worker(ctx: WorkerContext) -> Result<()> {
 
         let cfg = config.load();
         let intent_ttl = Duration::from_secs(cfg.proxy.transfer_intent_ttl);
-        let resolve = routing::resolve_backend(&src_addr, &sessions, &state, &routing, intent_ttl);
+        let resolve = routing::resolve_backend(src_addr.ip(), &sessions, &state, &routing, intent_ttl);
 
         let (target, route_reason) = match resolve {
             ResolveResult::Server(s, reason) => (s, reason),

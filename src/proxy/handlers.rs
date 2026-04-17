@@ -79,7 +79,7 @@ pub async fn handle_known_client(
             if let Some(steam_id) = extract_steam_id_64_from_packet(data) {
                 debug!("Extracted SteamID64 {} from {}", steam_id, src_addr);
                 sessions.set_steam_id(&src_addr, steam_id);
-                routing.insert_triage(src_addr.ip(), steam_id);
+                routing.insert_known_player(src_addr.ip(), steam_id);
                 metrics::counter!("steamid_extractions_total", "result" => "ok").increment(1);
 
                 if let Some(session) = sessions.get_session(&src_addr) {

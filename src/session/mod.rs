@@ -195,8 +195,8 @@ pub struct SessionStore {
     inner: Arc<DashMap<SessionId, Session>>,
     /// Transfer intents: client IP → target backend for reconnecting clients.
     transfer_intents: TransferIntentStore,
-    /// Optional routing state — if set, `remove()` automatically cleans up
-    /// the permanent SteamID mapping for the removed session.
+    /// Optional routing state — if set, `remove()` marks the known-player
+    /// entry as disconnected (starts TTL countdown).
     /// Shared across all clones via ArcSwap so it can be set after cloning.
     routing: Arc<ArcSwap<Option<RoutingState>>>,
     /// Optional sender for disconnect reports.  When set, `remove()` and
@@ -216,6 +216,8 @@ impl SessionStore {
         }
     }
 
+    /// Attach routing state so `remove()` can mark known-player entries as disconnected.
+    /// Visible to all clones immediately.
     pub fn set_routing(&self, routing: RoutingState) {
         self.routing.store(Arc::new(Some(routing)));
     }
@@ -324,8 +326,10 @@ impl SessionStore {
             let duration = Instant::now().duration_since(s.connected_at).as_secs_f64();
             metrics::histogram!("session_duration_seconds").record(duration);
             self.update_gauges();
+
+            // Start the known-player TTL countdown on disconnect.
             if let Some(ref routing) = **self.routing.load() {
-                routing.remove_steam_id(client_addr);
+                routing.mark_disconnected(&client_addr.ip());
             }
             self.report_disconnect(&s);
             s
@@ -395,15 +399,9 @@ impl SessionStore {
 
         let mut expired = Vec::with_capacity(to_remove.len());
         for addr in to_remove {
-            if let Some((_, session)) = self.inner.remove(&addr) {
-                metrics::histogram!("session_duration_seconds")
-                    .record(now.duration_since(session.connected_at).as_secs_f64());
-                self.report_disconnect(&session);
+            if let Some(session) = self.remove(&addr) {
                 expired.push((addr, session));
             }
-        }
-        if !expired.is_empty() {
-            self.update_gauges();
         }
         expired
     }

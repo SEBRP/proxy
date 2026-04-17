@@ -125,7 +125,7 @@ graph TB
 | **OOB Handler** | Detects connectionless packets (4-byte `0xFFFFFFFF` prefix). Routes queries statelessly, creates sessions on `A2S_GETCHALLENGE`. Checks transfer intents on reconnect. |
 | **Transfer Engine** | Injects `NET_StringCmd("retry")` into the client's channel stream. Stores transfer intent (SteamID → target backend) with TTL. On reconnect, routes to target and injects backend password. |
 | **Rate Limiter** | Per-IP sliding window rate limiter on new connection handshakes (`src/rate_limiter.rs`). |
-| **Daemon Client** | gRPC client connecting to the MultiServer daemon (`src/daemon_client.rs`). Receives server list, routing rules, transfer commands, and health status. Reports real client IPs back to the daemon. Auto-reconnects with 5s backoff; cached state preserved during disconnects. |
+| **Daemon Client** | gRPC client connecting to the MultiServer daemon (`src/daemon/`). Receives server list, routing rules, transfer commands, and health status. Reports real client IPs back to the daemon. Auto-reconnects with 5s backoff; cached state preserved during disconnects. |
 | **TUI** | Interactive terminal dashboard (ratatui) showing servers, players, and logs. Transfers can be triggered from the player list. Falls back to headless mode when no TTY is detected. |
 
 ---
@@ -195,7 +195,7 @@ The transfer uses `retry`, which triggers a full disconnect/reconnect cycle. The
 - **Graceful shutdown** -- SIGTERM/SIGINT disconnects all clients with a reason message before exiting.
 - **Hot config reload** -- SIGHUP reloads `config.toml` without restart (parse errors logged, old config kept).
 - **Panic isolation** -- Relay tasks wrapped in `catch_unwind`; a panic tears down only the affected session.
-- **Prometheus metrics** -- Optional `/metrics` endpoint. See [METRICS.md](METRICS.md) for the full reference.
+- **Prometheus metrics** -- Optional `/metrics` endpoint. Grafana dashboard in `grafana/dashboards/proxy.json`.
 - **File logging** -- Optional daily log files (`YYYY/MM/DD.log`) written on a dedicated thread.
 - **TUI dashboard** -- Interactive terminal UI showing servers, connected players, daemon connection status, and a scrollable log. Transfers can be initiated by selecting a player and choosing a target backend.
 
@@ -282,4 +282,4 @@ The binary auto-detects whether a TTY is present. With a TTY it launches the int
 
 ## Metrics
 
-Optional Prometheus endpoint. Set `metrics_bind` in config to enable. See [METRICS.md](METRICS.md) for the full metric reference and suggested Grafana panels.
+Optional Prometheus endpoint. Set `metrics_bind` in config to enable. Grafana dashboard in `grafana/dashboards/proxy.json`.

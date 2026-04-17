@@ -12,7 +12,7 @@ use crate::protocol::{
     describe_packet, hex_prefix, read_channel_challenge, read_seq, sniff_disconnect, write_seq,
 };
 use crate::routing::RoutingState;
-use crate::session::{ChannelState, SessionPhase, SessionStore, CONNECT_DEADLINE};
+use crate::session::{ChannelState, SessionPhase, SessionStore, TRANSFER_DEADLINE};
 
 /// How many copies of the redirect retry packet to send (UDP loss tolerance).
 const REDIRECT_RETRY_COPIES: u32 = 3;
@@ -111,32 +111,54 @@ pub fn spawn_backend_relay(
                                             chal, client_addr, expected_backend,
                                         );
 
-                                        // Check if this client needs a redirect (routing mismatch).
-                                        if channel.needs_redirect.load(Ordering::Acquire) {
-                                            let target = channel.redirect_target.lock().unwrap().take();
-                                            channel.needs_redirect.store(false, Ordering::Release);
-                                            if let Some(target_name) = target {
-                                                tracing::info!(
-                                                    "Redirect triggered for {} -> {} (challenge captured)",
-                                                    client_addr, target_name
-                                                );
-                                                sessions.set_transfer_intent(
-                                                    client_addr.ip(),
-                                                    target_name.clone(),
-                                                );
-                                                let client_seq = channel.last_client_seq.load(Ordering::Acquire);
-                                                let retry_seq = raw_seq.wrapping_add(1);
-                                                let retry_pkt = build_retry_command(retry_seq, client_seq, chal);
-                                                sessions.set_pending_retry(&client_addr, true);
-                                                for i in 0..REDIRECT_RETRY_COPIES {
-                                                    let _ = listener.send_to(&retry_pkt, client_addr).await;
-                                                    if i + 1 < REDIRECT_RETRY_COPIES {
-                                                        tokio::time::sleep(REDIRECT_RETRY_INTERVAL).await;
-                                                    }
+                                        // Atomically check PendingRedirect and transition to
+                                        // Transferring under a single lock acquisition, so no
+                                        // concurrent handler can change the phase in between.
+                                        let pending_redirect_target =
+                                            if let Some(session) = sessions.get_session(&client_addr) {
+                                                let mut phase = session.phase.lock().unwrap();
+                                                if let SessionPhase::PendingRedirect { ref target, .. } = *phase {
+                                                    let target_name = target.clone();
+                                                    let old_label = phase.label();
+                                                    let new_phase = SessionPhase::Transferring {
+                                                        target: target_name.clone(),
+                                                        deadline: std::time::Instant::now() + TRANSFER_DEADLINE,
+                                                    };
+                                                    let new_label = new_phase.label();
+                                                    metrics::gauge!("session_phase_total", "phase" => old_label).decrement(1.0);
+                                                    metrics::gauge!("session_phase_total", "phase" => new_label).increment(1.0);
+                                                    metrics::counter!("session_phase_transitions_total", "from" => old_label, "to" => new_label).increment(1);
+                                                    *phase = new_phase;
+                                                    Some(target_name)
+                                                } else {
+                                                    None
                                                 }
-                                                metrics::counter!("triage_redirects_total", "target" => target_name)
-                                                    .increment(1);
+                                            } else {
+                                                None
+                                            };
+
+                                        if let Some(target_name) = pending_redirect_target {
+                                            tracing::info!(
+                                                "Redirect triggered for {} → {} (challenge captured)",
+                                                client_addr, target_name
+                                            );
+                                            sessions.set_transfer_intent(
+                                                client_addr.ip(),
+                                                target_name.clone(),
+                                            );
+                                            let client_seq = channel.last_client_seq.load(Ordering::Acquire);
+                                            let retry_seq = raw_seq.wrapping_add(1);
+                                            let retry_pkt = build_retry_command(retry_seq, client_seq, chal);
+
+                                            channel.pending_retry.store(true, Ordering::Release);
+                                            for i in 0..REDIRECT_RETRY_COPIES {
+                                                let _ = listener.send_to(&retry_pkt, client_addr).await;
+                                                if i + 1 < REDIRECT_RETRY_COPIES {
+                                                    tokio::time::sleep(REDIRECT_RETRY_INTERVAL).await;
+                                                }
                                             }
+                                            metrics::counter!("routing_redirects_total", "target" => target_name)
+                                                .increment(1);
                                         }
                                     }
                                 }
@@ -169,8 +191,7 @@ pub fn spawn_backend_relay(
                                             "Client {} connected: SteamID {} → {} (reporting to daemon)",
                                             client_addr, sid, backend_name,
                                         );
-                                        routing.insert_steam_id(client_addr, sid);
-                                        routing.remove_triage(&client_addr.ip());
+                                        routing.insert_known_player(client_addr.ip(), sid);
 
                                         if let Some(session) = sessions.get_session(&client_addr) {
                                             session.transition(SessionPhase::Active);
