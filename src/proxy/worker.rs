@@ -175,7 +175,7 @@ pub async fn run_worker(ctx: WorkerContext) -> Result<()> {
                     ),
                 };
                 tracing::warn!("Rejecting connection from {} — {}", src_addr, log_reason);
-                reject_backends(&rejection, &listener, src_addr, data, msg, steam_auth.as_ref()).await;
+                reject_backends(&rejection, &listener, src_addr, data, msg, reject_reason, steam_auth.as_ref()).await;
                 continue;
             }
         };

@@ -111,31 +111,13 @@ pub fn spawn_backend_relay(
                                             chal, client_addr, expected_backend,
                                         );
 
-                                        // Atomically check PendingRedirect and transition to
-                                        // Transferring under a single lock acquisition, so no
-                                        // concurrent handler can change the phase in between.
-                                        let pending_redirect_target =
-                                            if let Some(session) = sessions.get_session(&client_addr) {
-                                                let mut phase = session.phase.lock().unwrap();
-                                                if let SessionPhase::PendingRedirect { ref target, .. } = *phase {
-                                                    let target_name = target.clone();
-                                                    let old_label = phase.label();
-                                                    let new_phase = SessionPhase::Transferring {
-                                                        target: target_name.clone(),
-                                                        deadline: std::time::Instant::now() + TRANSFER_DEADLINE,
-                                                    };
-                                                    let new_label = new_phase.label();
-                                                    metrics::gauge!("session_phase_total", "phase" => old_label).decrement(1.0);
-                                                    metrics::gauge!("session_phase_total", "phase" => new_label).increment(1.0);
-                                                    metrics::counter!("session_phase_transitions_total", "from" => old_label, "to" => new_label).increment(1);
-                                                    *phase = new_phase;
-                                                    Some(target_name)
-                                                } else {
-                                                    None
-                                                }
-                                            } else {
-                                                None
-                                            };
+                                        let pending_redirect_target = sessions
+                                            .get_session(&client_addr)
+                                            .and_then(|session| {
+                                                session.try_start_transfer(
+                                                    std::time::Instant::now() + TRANSFER_DEADLINE,
+                                                )
+                                            });
 
                                         if let Some(target_name) = pending_redirect_target {
                                             tracing::info!(
