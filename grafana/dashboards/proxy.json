@@ -298,19 +298,20 @@
       ]
     },
     {
-      "title": "Connections Rejected (Backends Offline)",
+      "title": "Connections Rejected (Backends)",
       "type": "timeseries",
       "datasource": { "type": "prometheus", "uid": "${datasource}" },
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 22 },
       "fieldConfig": {
         "defaults": {
           "custom": { "fillOpacity": 20, "lineWidth": 2 },
-          "color": { "fixedColor": "red", "mode": "fixed" },
+          "color": { "mode": "palette-classic" },
           "unit": "short"
         }
       },
       "targets": [
-        { "expr": "increase(connections_rejected_offline_total{instance=~\"$instance\"}[1m])", "legendFormat": "Rejected (offline)" }
+        { "expr": "increase(connections_rejected_offline_total{instance=~\"$instance\"}[1m])", "legendFormat": "Backends offline" },
+        { "expr": "increase(connections_rejected_backends_full_total{instance=~\"$instance\"}[1m])", "legendFormat": "Backends full" }
       ]
     },
 
@@ -334,11 +335,11 @@
       },
       "options": { "tooltip": { "mode": "multi" } },
       "targets": [
-        { "expr": "sum(session_phase_total{instance=~\"$instance\", phase=\"Handshaking\"}) by (phase)", "legendFormat": "Handshaking" },
-        { "expr": "sum(session_phase_total{instance=~\"$instance\", phase=\"Connecting\"}) by (phase)", "legendFormat": "Connecting" },
-        { "expr": "sum(session_phase_total{instance=~\"$instance\", phase=\"PendingRedirect\"}) by (phase)", "legendFormat": "Pending Redirect" },
-        { "expr": "sum(session_phase_total{instance=~\"$instance\", phase=\"Active\"}) by (phase)", "legendFormat": "Active" },
-        { "expr": "sum(session_phase_total{instance=~\"$instance\", phase=\"Transferring\"}) by (phase)", "legendFormat": "Transferring" }
+        { "expr": "sum(session_phase_total{instance=~\"$instance\", phase=\"handshaking\"}) by (phase)", "legendFormat": "Handshaking" },
+        { "expr": "sum(session_phase_total{instance=~\"$instance\", phase=\"connecting\"}) by (phase)", "legendFormat": "Connecting" },
+        { "expr": "sum(session_phase_total{instance=~\"$instance\", phase=\"pending_redirect\"}) by (phase)", "legendFormat": "Pending Redirect" },
+        { "expr": "sum(session_phase_total{instance=~\"$instance\", phase=\"active\"}) by (phase)", "legendFormat": "Active" },
+        { "expr": "sum(session_phase_total{instance=~\"$instance\", phase=\"transferring\"}) by (phase)", "legendFormat": "Transferring" }
       ]
     },
     {
