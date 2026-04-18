@@ -167,13 +167,39 @@ impl Session {
     /// and `session_phase_transitions_total` counter.
     pub fn transition(&self, new_phase: SessionPhase) {
         let mut guard = self.phase.lock().unwrap();
+        Self::transition_inner(&mut guard, new_phase);
+    }
+
+    /// If the current phase is `PendingRedirect`, atomically transition to
+    /// `Transferring` and return the target server name.  Otherwise return
+    /// `None`.  This keeps the conditional check and the metric bookkeeping
+    /// under a single lock acquisition — no TOCTOU window.
+    pub fn try_start_transfer(&self, deadline: std::time::Instant) -> Option<String> {
+        let mut guard = self.phase.lock().unwrap();
+        if let SessionPhase::PendingRedirect { ref target, .. } = *guard {
+            let target_name = target.clone();
+            Self::transition_inner(
+                &mut guard,
+                SessionPhase::Transferring {
+                    target: target_name.clone(),
+                    deadline,
+                },
+            );
+            Some(target_name)
+        } else {
+            None
+        }
+    }
+
+    /// Shared implementation: update gauges/counters and overwrite the phase.
+    fn transition_inner(guard: &mut std::sync::MutexGuard<'_, SessionPhase>, new_phase: SessionPhase) {
         let old_label = guard.label();
         let new_label = new_phase.label();
         metrics::gauge!("session_phase_total", "phase" => old_label).decrement(1.0);
         metrics::gauge!("session_phase_total", "phase" => new_label).increment(1.0);
         metrics::counter!("session_phase_transitions_total", "from" => old_label, "to" => new_label)
             .increment(1);
-        *guard = new_phase;
+        **guard = new_phase;
     }
 }
 

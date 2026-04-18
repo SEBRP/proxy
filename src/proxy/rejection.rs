@@ -101,6 +101,20 @@ impl RejectionHandler {
         self.pending.len()
     }
 
+    /// Generate an opaque server challenge for the Source handshake.
+    ///
+    /// In the Source connect flow the client sends a random `client_challenge`
+    /// in `A2S_GETCHALLENGE` and expects the server to echo it back inside
+    /// `S2C_CHALLENGE` alongside a new `server_challenge`.  The client then
+    /// echoes `server_challenge` in its `C2S_CONNECT` packet — the server
+    /// verifies the echo to prove the client actually received the challenge
+    /// (prevents spoofed connect packets from triggering reject popups).
+    ///
+    /// The value itself is never inspected by the client; it only needs to be
+    /// unpredictable enough that an attacker can't guess it.  We mix the
+    /// current sub-second timestamp, the client's source port, and the
+    /// client_challenge through XOR / multiply to produce a sufficiently
+    /// unique nonce.
     fn gen_challenge(src_addr: SocketAddr, client_challenge: i32) -> i32 {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -144,10 +158,16 @@ pub async fn reject_backends(
     src_addr: SocketAddr,
     data: &[u8],
     msg: String,
+    reason: crate::routing::RejectReason,
     steam_auth: Option<&SteamAuthHandle>,
 ) -> bool {
     handler
         .issue_challenge(listener, src_addr, data, msg, steam_auth)
         .await;
+    let metric = match reason {
+        crate::routing::RejectReason::NoServers => "connections_rejected_offline_total",
+        crate::routing::RejectReason::AllFull => "connections_rejected_backends_full_total",
+    };
+    metrics::counter!(metric).increment(1);
     true
 }
