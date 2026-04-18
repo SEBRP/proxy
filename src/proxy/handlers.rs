@@ -30,43 +30,29 @@ pub async fn handle_known_client(
     data: &mut [u8],
     src_addr: SocketAddr,
 ) -> Result<()> {
-    // Check if the session is in the Transferring phase (mid-transfer drop-all).
-    let is_transferring = sessions
-        .get_session(&src_addr)
-        .map(|s| matches!(*s.phase.lock().unwrap(), SessionPhase::Transferring { .. }))
-        .unwrap_or(false);
-
-    if is_transferring {
-        if sniff_disconnect(data) {
-            info!("Client {} disconnected after transfer (expected — reconnecting to new server)", src_addr);
-            if let Some(backend_socket) = sessions.get_backend_socket(&src_addr) {
-                if let Some(backend_addr) = sessions.get_backend_addr(&src_addr) {
-                    let _ = backend_socket.send_to(data, backend_addr).await;
-                }
-            }
-            sessions.remove(&src_addr);
-            metrics::counter!("disconnects_total", "reason" => "transfer").increment(1);
-            return Ok(());
-        }
-        debug!(
-            "[w{}] Dropping packet from {} during transfer ({})",
-            worker_id, src_addr, describe_packet(data)
-        );
-        return Ok(());
-    }
-
     if sniff_disconnect(data) {
-        info!(
-            "Client {} sent disconnect — pkt: {} | hex: [{}]",
-            src_addr, describe_packet(data), hex_prefix(data, 16),
-        );
+        let reason = sessions
+            .get_session(&src_addr)
+            .map(|s| matches!(*s.phase.lock().unwrap(), SessionPhase::Transferring { .. }))
+            .unwrap_or(false);
+
+        if reason {
+            info!("Client {} disconnected after transfer (expected — reconnecting to new server)", src_addr);
+        } else {
+            info!(
+                "Client {} sent disconnect — pkt: {} | hex: [{}]",
+                src_addr, describe_packet(data), hex_prefix(data, 16),
+            );
+        }
+
         if let Some(backend_socket) = sessions.get_backend_socket(&src_addr) {
             if let Some(backend_addr) = sessions.get_backend_addr(&src_addr) {
                 let _ = backend_socket.send_to(data, backend_addr).await;
             }
         }
         sessions.remove(&src_addr);
-        metrics::counter!("disconnects_total", "reason" => "client").increment(1);
+        let metric_reason = if reason { "transfer" } else { "client" };
+        metrics::counter!("disconnects_total", "reason" => metric_reason).increment(1);
         return Ok(());
     }
 
