@@ -37,7 +37,9 @@ async fn main() -> Result<()> {
     if let Some(addr) = config.proxy.metrics_bind {
         use metrics_exporter_prometheus::Matcher;
         let handshake_buckets = vec![0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0];
-        let session_buckets = vec![1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0];
+        let session_buckets = vec![
+            1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0,
+        ];
         let bound = metrics_init::init_prometheus(&addr.to_string(), move |b| {
             b.set_buckets_for_metric(
                 Matcher::Prefix("transfer_duration".to_string()),
@@ -97,11 +99,8 @@ async fn main() -> Result<()> {
     proxy.set_daemon_client(daemon_handle.clone());
 
     if is_tty {
-        let transfer_engine = TransferEngine::new(
-            sessions.clone(),
-            listener.clone(),
-            state.clone(),
-        );
+        let transfer_engine =
+            TransferEngine::new(sessions.clone(), listener.clone(), state.clone());
 
         let proxy_handle = tokio::spawn(async move {
             if let Err(e) = proxy.run().await {

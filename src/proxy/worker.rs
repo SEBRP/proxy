@@ -8,15 +8,15 @@ use tracing::debug;
 
 use crate::config::Config;
 use crate::daemon::DaemonClientHandle;
+use crate::protocol::MAX_PACKET_SIZE;
 use crate::protocol::{OobType, Packet, build_a2s_info_response, classify, describe_packet};
 use crate::proxy::handlers::{create_session, handle_known_client, handle_stateless_query};
 use crate::proxy::rejection::{RejectionHandler, reject_backends, reject_proxy_full};
-use crate::state::ProxyState;
 use crate::rate_limiter::RateLimiter;
 use crate::routing::{self, RejectReason, ResolveResult, RoutingState};
 use crate::session::SessionStore;
+use crate::state::ProxyState;
 use crate::steam_auth::SteamAuthHandle;
-use crate::protocol::MAX_PACKET_SIZE;
 
 /// All shared state a relay worker needs — passed as a single struct instead
 /// of 11 individual arguments.
@@ -84,8 +84,13 @@ pub async fn run_worker(ctx: WorkerContext) -> Result<()> {
                         let hostname = steam_cfg.resolve_hostname(count as u32, max_p as u32);
                         let port = listener.local_addr().map(|a| a.port()).unwrap_or(27015);
                         let pkt = build_a2s_info_response(
-                            &hostname, &steam_cfg.map, &steam_cfg.gamemode,
-                            count, max_p, &steam_cfg.version, port,
+                            &hostname,
+                            &steam_cfg.map,
+                            &steam_cfg.gamemode,
+                            count,
+                            max_p,
+                            &steam_cfg.version,
+                            port,
                         );
                         if let Err(e) = listener.send_to(&pkt, src_addr).await {
                             debug!("Failed to send A2S_INFO response to {}: {}", src_addr, e);
@@ -93,7 +98,8 @@ pub async fn run_worker(ctx: WorkerContext) -> Result<()> {
                         if let Some(ref sa) = steam_auth {
                             sa.set_player_count(count as u32);
                         }
-                        metrics::counter!("queries_handled_total", "handler" => "proxy").increment(1);
+                        metrics::counter!("queries_handled_total", "handler" => "proxy")
+                            .increment(1);
                         continue;
                     }
                 }
@@ -106,7 +112,8 @@ pub async fn run_worker(ctx: WorkerContext) -> Result<()> {
                     } else {
                         debug!(
                             "Steam did NOT handle {} from {} — forwarding to backend",
-                            describe_packet(data), src_addr
+                            describe_packet(data),
+                            src_addr
                         );
                     }
                     fed
@@ -128,7 +135,9 @@ pub async fn run_worker(ctx: WorkerContext) -> Result<()> {
             }
             Packet::Oob(OobType::A2sGetChallenge) => {}
             Packet::Oob(OobType::C2sConnect) => {
-                rejection.handle_connect_echo(&listener, src_addr, data).await;
+                rejection
+                    .handle_connect_echo(&listener, src_addr, data)
+                    .await;
                 continue;
             }
             _ => {
@@ -144,7 +153,9 @@ pub async fn run_worker(ctx: WorkerContext) -> Result<()> {
                 if !steam_took_it {
                     debug!(
                         "Dropping unknown packet from {} (len={}, first_byte=0x{:02X})",
-                        src_addr, len, data.first().copied().unwrap_or(0)
+                        src_addr,
+                        len,
+                        data.first().copied().unwrap_or(0)
                     );
                 }
                 continue;
@@ -159,23 +170,32 @@ pub async fn run_worker(ctx: WorkerContext) -> Result<()> {
 
         let cfg = config.load();
         let intent_ttl = Duration::from_secs(cfg.proxy.transfer_intent_ttl);
-        let resolve = routing::resolve_backend(src_addr.ip(), &sessions, &state, &routing, intent_ttl);
+        let resolve =
+            routing::resolve_backend(src_addr.ip(), &sessions, &state, &routing, intent_ttl);
 
         let (target, route_reason) = match resolve {
             ResolveResult::Server(s, reason) => (s, reason),
             ResolveResult::Reject(reject_reason) => {
                 let (log_reason, msg) = match reject_reason {
-                    RejectReason::NoServers => (
-                        "all servers offline",
-                        state.offline_message().to_string(),
-                    ),
+                    RejectReason::NoServers => {
+                        ("all servers offline", state.offline_message().to_string())
+                    }
                     RejectReason::AllFull => (
                         "all servers full",
                         crate::rejection_messages::BACKENDS_FULL.to_string(),
                     ),
                 };
                 tracing::warn!("Rejecting connection from {} — {}", src_addr, log_reason);
-                reject_backends(&rejection, &listener, src_addr, data, msg, reject_reason, steam_auth.as_ref()).await;
+                reject_backends(
+                    &rejection,
+                    &listener,
+                    src_addr,
+                    data,
+                    msg,
+                    reject_reason,
+                    steam_auth.as_ref(),
+                )
+                .await;
                 continue;
             }
         };
@@ -183,18 +203,33 @@ pub async fn run_worker(ctx: WorkerContext) -> Result<()> {
         if sessions.active_count() as u32 >= cfg.proxy.max_players {
             tracing::warn!(
                 "Rejecting connection from {} — max_players ({}) reached",
-                src_addr, cfg.proxy.max_players
+                src_addr,
+                cfg.proxy.max_players
             );
             reject_proxy_full(
-                &rejection, &listener, src_addr, data, &state,
-                &cfg.daemon.proxy_id, steam_auth.as_ref(),
-            ).await;
+                &rejection,
+                &listener,
+                src_addr,
+                data,
+                &state,
+                &cfg.daemon.proxy_id,
+                steam_auth.as_ref(),
+            )
+            .await;
             continue;
         }
 
         create_session(
-            id, &listener, &sessions, &routing, &daemon_client,
-            target, route_reason, src_addr, data,
-        ).await?;
+            id,
+            &listener,
+            &sessions,
+            &routing,
+            &daemon_client,
+            target,
+            route_reason,
+            src_addr,
+            data,
+        )
+        .await?;
     }
 }

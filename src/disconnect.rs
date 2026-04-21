@@ -13,11 +13,7 @@ use crate::session::{Session, SessionStore};
 /// This is the single implementation used by the reaper, the shutdown path,
 /// and the relay error/panic handler — keeping the seq/ack/challenge logic
 /// in one place.
-pub async fn disconnect_session(
-    session: &Session,
-    listener: &Arc<UdpSocket>,
-    reason: &str,
-) {
+pub async fn disconnect_session(session: &Session, listener: &Arc<UdpSocket>, reason: &str) {
     let out_seq = session
         .channel
         .last_backend_seq
@@ -38,11 +34,7 @@ pub async fn disconnect_session(
 
 /// Disconnect every session in the store and remove them all.
 /// Used on proxy shutdown.
-pub async fn disconnect_all(
-    sessions: &SessionStore,
-    listener: &Arc<UdpSocket>,
-    reason: &str,
-) {
+pub async fn disconnect_all(sessions: &SessionStore, listener: &Arc<UdpSocket>, reason: &str) {
     let clients = sessions.all_client_addrs();
     if clients.is_empty() {
         return;

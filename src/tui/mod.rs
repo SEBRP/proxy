@@ -1,5 +1,12 @@
-mod app;
+// The old `app` module is replaced by individual files.
+// We keep the name `app` as a re-export module for `render.rs` backward compat.
+mod kick_popup;
+mod mapping_row;
+mod panel;
 mod render;
+mod server_row;
+mod transfer_popup;
+mod tui_app;
 
 use std::time::Duration;
 
@@ -8,15 +15,17 @@ use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers};
 use futures::StreamExt;
 use tracing::Level;
 
-use app::Panel;
+use panel::Panel;
 
-pub use app::App;
+pub use mapping_row::MappingKind;
+pub use transfer_popup::{PopupState, TransferPopup};
+pub use tui_app::App;
 
-const TICK_RATE_MS: u64 = 250;
+use crate::constants::TUI_TICK_RATE_MS;
 
 pub async fn run_tui(mut app: App) -> Result<()> {
     let mut terminal = ratatui::init();
-    let tick_rate = Duration::from_millis(TICK_RATE_MS);
+    let tick_rate = Duration::from_millis(TUI_TICK_RATE_MS);
     let mut reader = EventStream::new();
 
     loop {

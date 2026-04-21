@@ -1,5 +1,6 @@
 use super::bits::BitWriter;
 use super::types::*;
+use crate::constants::{GMOD_APP_ID, SOURCE_PROTOCOL_VERSION};
 
 /// Source Engine CRC16: CRC32 folded to 16 bits via XOR.
 /// Src: engine/net_chan.cpp CNetChan::BufferToShortChecksum
@@ -13,12 +14,7 @@ fn crc16(data: &[u8]) -> u16 {
 ///
 /// The checksum covers everything after itself (relState onward).
 /// Src: engine/net_chan.cpp CNetChan::SendDatagram / ProcessPacketHeader
-fn build_channel_packet(
-    out_seq: u32,
-    in_ack: u32,
-    challenge: u32,
-    payload: &[u8],
-) -> Vec<u8> {
+fn build_channel_packet(out_seq: u32, in_ack: u32, challenge: u32, payload: &[u8]) -> Vec<u8> {
     let has_challenge = challenge != 0;
     let flags = if has_challenge {
         PacketFlags::CHALLENGE.bits()
@@ -99,9 +95,6 @@ pub fn extract_connect_challenge(data: &[u8]) -> Option<i32> {
     }
     Some(i32::from_le_bytes(data[13..17].try_into().ok()?))
 }
-
-const GMOD_APP_ID: u16 = 4000;
-const SOURCE_PROTOCOL_VERSION: u8 = 17;
 
 fn push_cstring(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(s.as_bytes());

@@ -3,9 +3,6 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 
-pub(crate) const CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
-pub(crate) const ENTRY_TTL: Duration = Duration::from_secs(60);
-
 #[derive(Debug)]
 pub struct RateLimiter {
     entries: DashMap<IpAddr, RateWindow>,
