@@ -11,10 +11,10 @@ use tokio::net::UdpSocket;
 use tracing::info;
 
 use crate::config::Config;
+use crate::constants::{RATE_LIMITER_CLEANUP_INTERVAL, RATE_LIMITER_ENTRY_TTL};
 use crate::daemon::DaemonClientHandle;
 use crate::proxy::rejection::RejectionHandler;
 use crate::proxy::worker::{WorkerContext, run_worker};
-use crate::constants::{RATE_LIMITER_CLEANUP_INTERVAL, RATE_LIMITER_ENTRY_TTL};
 use crate::rate_limiter::RateLimiter;
 use crate::routing::RoutingState;
 use crate::session::SessionStore;
