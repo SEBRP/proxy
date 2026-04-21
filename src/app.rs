@@ -42,9 +42,8 @@ pub fn spawn_config_reloader(path: PathBuf, config: Arc<ArcSwap<Config>>) {
     #[cfg(unix)]
     {
         tokio::spawn(async move {
-            let mut sighup =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
-                    .expect("Failed to register SIGHUP handler");
+            let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+                .expect("Failed to register SIGHUP handler");
             loop {
                 sighup.recv().await;
                 match Config::hot_reload(&path, &config) {
@@ -73,8 +72,7 @@ pub async fn shutdown_signal() {
 
     #[cfg(unix)]
     {
-        let mut sigterm =
-            signal::unix::signal(signal::unix::SignalKind::terminate()).unwrap();
+        let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate()).unwrap();
         tokio::select! {
             _ = signal::ctrl_c() => {}
             _ = sigterm.recv() => {}

@@ -14,10 +14,11 @@ use crate::config::Config;
 use crate::daemon::DaemonClientHandle;
 use crate::proxy::rejection::RejectionHandler;
 use crate::proxy::worker::{WorkerContext, run_worker};
-use crate::state::ProxyState;
-use crate::rate_limiter::{CLEANUP_INTERVAL, ENTRY_TTL, RateLimiter};
+use crate::constants::{RATE_LIMITER_CLEANUP_INTERVAL, RATE_LIMITER_ENTRY_TTL};
+use crate::rate_limiter::RateLimiter;
 use crate::routing::RoutingState;
 use crate::session::SessionStore;
+use crate::state::ProxyState;
 use crate::steam_auth::SteamAuthHandle;
 
 pub struct Proxy {
@@ -96,8 +97,8 @@ impl Proxy {
         let rl = self.rate_limiter.clone();
         join_set.spawn(async move {
             loop {
-                tokio::time::sleep(CLEANUP_INTERVAL).await;
-                rl.cleanup(ENTRY_TTL);
+                tokio::time::sleep(RATE_LIMITER_CLEANUP_INTERVAL).await;
+                rl.cleanup(RATE_LIMITER_ENTRY_TTL);
             }
         });
 

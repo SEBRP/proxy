@@ -7,19 +7,17 @@ use anyhow::Result;
 use tokio::net::UdpSocket;
 use tracing::{debug, info, warn};
 
+use crate::constants::CONNECT_DEADLINE;
 use crate::daemon::DaemonClientHandle;
 use crate::protocol::{
-    MAX_PACKET_SIZE, OobType, Packet, classify, describe_packet,
-    extract_steam_id_64_from_packet, hex_prefix, inject_connect_password, oob_type,
-    read_ack, read_seq, rewrite_info_port, sniff_disconnect, write_ack,
+    MAX_PACKET_SIZE, OobType, Packet, classify, describe_packet, extract_steam_id_64_from_packet,
+    hex_prefix, inject_connect_password, oob_type, read_ack, read_seq, rewrite_info_port,
+    sniff_disconnect, write_ack,
 };
-use crate::state::ProxyState;
 use crate::relay::spawn_backend_relay;
 use crate::routing::{self, RouteReason, RoutingState};
-use crate::session::{
-    ChannelState, Session, SessionPhase, SessionStore,
-    CONNECT_DEADLINE,
-};
+use crate::session::{ChannelState, Session, SessionPhase, SessionStore};
+use crate::state::ProxyState;
 
 /// Process a packet from a known (already-connected) client.
 pub async fn handle_known_client(
@@ -37,11 +35,16 @@ pub async fn handle_known_client(
             .unwrap_or(false);
 
         if reason {
-            info!("Client {} disconnected after transfer (expected — reconnecting to new server)", src_addr);
+            info!(
+                "Client {} disconnected after transfer (expected — reconnecting to new server)",
+                src_addr
+            );
         } else {
             info!(
                 "Client {} sent disconnect — pkt: {} | hex: [{}]",
-                src_addr, describe_packet(data), hex_prefix(data, 16),
+                src_addr,
+                describe_packet(data),
+                hex_prefix(data, 16),
             );
         }
 
@@ -60,7 +63,12 @@ pub async fn handle_known_client(
 
     match classify(data) {
         Packet::Oob(OobType::C2sConnect) => {
-            debug!("[w{}] {} → backend: {}", worker_id, src_addr, describe_packet(data));
+            debug!(
+                "[w{}] {} → backend: {}",
+                worker_id,
+                src_addr,
+                describe_packet(data)
+            );
 
             if let Some(steam_id) = extract_steam_id_64_from_packet(data) {
                 debug!("Extracted SteamID64 {} from {}", steam_id, src_addr);
@@ -69,9 +77,9 @@ pub async fn handle_known_client(
                 metrics::counter!("steamid_extractions_total", "result" => "ok").increment(1);
 
                 if let Some(session) = sessions.get_session(&src_addr) {
-                    if let Some(target) = routing::check_routing_mismatch(
-                        steam_id, &session.backend_name, state,
-                    ) {
+                    if let Some(target) =
+                        routing::check_routing_mismatch(steam_id, &session.backend_name, state)
+                    {
                         info!(
                             "Routing mismatch for {} (SteamID {}) — current: {}, target: {}",
                             src_addr, steam_id, session.backend_name, target
@@ -91,7 +99,8 @@ pub async fn handle_known_client(
             } else {
                 warn!(
                     "Failed to extract SteamID64 from {} ({} byte packet) — routing to default",
-                    src_addr, data.len(),
+                    src_addr,
+                    data.len(),
                 );
                 metrics::counter!("steamid_extractions_total", "result" => "fail").increment(1);
             }
@@ -109,12 +118,23 @@ pub async fn handle_known_client(
             }
         }
         Packet::Oob(_) | Packet::OobUnknown(_) => {
-            debug!("[w{}] {} → backend: {}", worker_id, src_addr, describe_packet(data));
+            debug!(
+                "[w{}] {} → backend: {}",
+                worker_id,
+                src_addr,
+                describe_packet(data)
+            );
         }
         Packet::Channel => {
             if let Some(session) = sessions.get_session(&src_addr) {
-                session.channel.last_client_seq.store(read_seq(data), Ordering::Release);
-                if matches!(*session.phase.lock().unwrap(), SessionPhase::Transferring { .. }) {
+                session
+                    .channel
+                    .last_client_seq
+                    .store(read_seq(data), Ordering::Release);
+                if matches!(
+                    *session.phase.lock().unwrap(),
+                    SessionPhase::Transferring { .. }
+                ) {
                     let ack = read_ack(data);
                     write_ack(data, ack.wrapping_sub(1));
                 }
@@ -128,8 +148,10 @@ pub async fn handle_known_client(
             let send_buf = pw_injected.as_deref().unwrap_or(data);
             backend_socket.send_to(send_buf, backend_addr).await?;
             sessions.touch(&src_addr);
-            metrics::counter!("packets_relayed_total", "direction" => "client_to_backend").increment(1);
-            metrics::counter!("bytes_relayed_total", "direction" => "client_to_backend").increment(send_buf.len() as u64);
+            metrics::counter!("packets_relayed_total", "direction" => "client_to_backend")
+                .increment(1);
+            metrics::counter!("bytes_relayed_total", "direction" => "client_to_backend")
+                .increment(send_buf.len() as u64);
         }
     }
 
@@ -208,7 +230,10 @@ pub async fn handle_stateless_query(
     querier: SocketAddr,
 ) {
     let Some(default) = state.default_server() else {
-        debug!("No default server available for stateless query from {}", querier);
+        debug!(
+            "No default server available for stateless query from {}",
+            querier
+        );
         return;
     };
     let backend_addr = default.address;

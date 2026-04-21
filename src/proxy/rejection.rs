@@ -1,20 +1,18 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use dashmap::DashMap;
 use tokio::net::UdpSocket;
 
+use crate::constants::OFFLINE_CHALLENGE_TTL;
 use crate::protocol::{
     build_oob_reject_with_challenge, build_s2c_challenge, extract_connect_challenge,
     extract_getchallenge_client_challenge,
 };
-use crate::state::ProxyState;
 use crate::rejection_messages;
+use crate::state::ProxyState;
 use crate::steam_auth::SteamAuthHandle;
-
-/// How long a pending challenge entry lives before it is considered stale.
-const OFFLINE_CHALLENGE_TTL: Duration = Duration::from_secs(30);
 
 /// (server_challenge, client_challenge, issued_at, reject_message)
 type Entry = (i32, i32, Instant, String);
@@ -50,8 +48,10 @@ impl RejectionHandler {
     ) {
         let client_challenge = extract_getchallenge_client_challenge(data).unwrap_or(0);
         let server_challenge = Self::gen_challenge(src_addr, client_challenge);
-        self.pending
-            .insert(src_addr.ip(), (server_challenge, client_challenge, Instant::now(), msg));
+        self.pending.insert(
+            src_addr.ip(),
+            (server_challenge, client_challenge, Instant::now(), msg),
+        );
 
         let server_steam_id = steam_auth.map_or(0u64, |sa| sa.steam_id());
         let pkt = build_s2c_challenge(server_challenge, client_challenge, server_steam_id);
