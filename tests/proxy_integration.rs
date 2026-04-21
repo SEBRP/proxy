@@ -15,8 +15,8 @@ use sv_proxy::ProxyState;
 use sv_proxy::config::Config;
 use sv_proxy::protocol::{NetMessage, OOB_HEADER, OobType, build_channel_disconnect};
 use sv_proxy::proxy::Proxy;
-use sv_proxy::state::BackendServerInfo;
 use sv_proxy::session::{SessionPhase, SessionStore};
+use sv_proxy::state::BackendServerInfo;
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
@@ -110,13 +110,17 @@ async fn start_proxy_with_state(
     let sessions = SessionStore::new();
     let proxy = Proxy::new(config, sessions.clone(), state).await.unwrap();
     let proxy_addr = proxy.listener().local_addr().unwrap();
-    let handle = tokio::spawn(async move { proxy.run().await.ok(); });
+    let handle = tokio::spawn(async move {
+        proxy.run().await.ok();
+    });
     tokio::time::sleep(Duration::from_millis(10)).await;
     (sessions, proxy_addr, handle)
 }
 
 /// Start proxy with a single default backend, no password.
-async fn start_proxy(backend_addr: SocketAddr) -> (SessionStore, SocketAddr, tokio::task::JoinHandle<()>) {
+async fn start_proxy(
+    backend_addr: SocketAddr,
+) -> (SessionStore, SocketAddr, tokio::task::JoinHandle<()>) {
     let state = make_proxy_state(&[("lobby", backend_addr, true, None)]);
     start_proxy_with_state(&make_config_toml(0), state).await
 }
@@ -150,9 +154,9 @@ fn make_connect_packet(challenge: i32, password: &str) -> Vec<u8> {
     let mut pkt = Vec::from(OOB_HEADER);
     pkt.push(OobType::C2sConnect as u8);
     pkt.extend_from_slice(&24i32.to_le_bytes()); // protocol version
-    pkt.extend_from_slice(&3i32.to_le_bytes());  // auth protocol (STEAM)
+    pkt.extend_from_slice(&3i32.to_le_bytes()); // auth protocol (STEAM)
     pkt.extend_from_slice(&challenge.to_le_bytes());
-    pkt.extend_from_slice(&0i32.to_le_bytes());  // client challenge
+    pkt.extend_from_slice(&0i32.to_le_bytes()); // client challenge
     pkt.extend_from_slice(b"player_name\0");
     pkt.extend_from_slice(password.as_bytes());
     pkt.push(0);
@@ -167,7 +171,10 @@ fn extract_password_from_connect(packet: &[u8]) -> Option<String> {
     let strings = packet.get(21..)?;
     let name_nul = strings.iter().position(|&b| b == 0)?;
     let pw_start = name_nul + 1;
-    let pw_end = strings.get(pw_start..)?.iter().position(|&b| b == 0)
+    let pw_end = strings
+        .get(pw_start..)?
+        .iter()
+        .position(|&b| b == 0)
         .map(|i| pw_start + i)
         .unwrap_or(strings.len());
     String::from_utf8(strings[pw_start..pw_end].to_vec()).ok()
@@ -190,7 +197,11 @@ async fn single_client_round_trip() {
     let mut buf = [0u8; 1500];
     let (len, from) = recv_timeout(&backend, &mut buf, 500, "backend recv handshake").await;
     assert_eq!(&buf[..len], &handshake[..]);
-    assert_ne!(from.port(), proxy_addr.port(), "traffic must arrive from an ephemeral port");
+    assert_ne!(
+        from.port(),
+        proxy_addr.port(),
+        "traffic must arrive from an ephemeral port"
+    );
 
     backend.send_to(b"hello from backend", from).await.unwrap();
     let (len, from) = recv_timeout(&client, &mut buf, 500, "client recv reply").await;
@@ -218,7 +229,10 @@ async fn two_clients_get_distinct_backend_ports() {
     client_b.send_to(&handshake, proxy_addr).await.unwrap();
     let (_, port_b) = recv_timeout(&backend, &mut buf, 500, "backend recv B").await;
 
-    assert_ne!(port_a, port_b, "each client must have a unique backend-facing port");
+    assert_ne!(
+        port_a, port_b,
+        "each client must have a unique backend-facing port"
+    );
     assert_eq!(sessions.active_count(), 2);
     handle.abort();
 }
@@ -232,14 +246,27 @@ async fn same_client_reuses_session() {
     let (client, _) = ephemeral_socket().await;
     let mut buf = [0u8; 1500];
 
-    client.send_to(&make_getchallenge(), proxy_addr).await.unwrap();
+    client
+        .send_to(&make_getchallenge(), proxy_addr)
+        .await
+        .unwrap();
     let (_, port_1) = recv_timeout(&backend, &mut buf, 500, "pkt1").await;
 
-    client.send_to(&make_channel_packet(1, 0, b"data"), proxy_addr).await.unwrap();
+    client
+        .send_to(&make_channel_packet(1, 0, b"data"), proxy_addr)
+        .await
+        .unwrap();
     let (_, port_2) = recv_timeout(&backend, &mut buf, 500, "pkt2").await;
 
-    assert_eq!(port_1, port_2, "same client must reuse the same ephemeral port");
-    assert_eq!(sessions.active_count(), 1, "must not create a second session");
+    assert_eq!(
+        port_1, port_2,
+        "same client must reuse the same ephemeral port"
+    );
+    assert_eq!(
+        sessions.active_count(),
+        1,
+        "must not create a second session"
+    );
     handle.abort();
 }
 
@@ -250,7 +277,10 @@ async fn session_timeout_reaping() {
     let (sessions, proxy_addr, handle) = start_proxy(backend_addr).await;
 
     let (client, _) = ephemeral_socket().await;
-    client.send_to(&make_getchallenge(), proxy_addr).await.unwrap();
+    client
+        .send_to(&make_getchallenge(), proxy_addr)
+        .await
+        .unwrap();
     let mut buf = [0u8; 1500];
     recv_timeout(&backend, &mut buf, 500, "backend recv").await;
     assert_eq!(sessions.active_count(), 1);
@@ -305,15 +335,25 @@ async fn client_disconnect_removes_session() {
     let (sessions, proxy_addr, handle) = start_proxy(backend_addr).await;
 
     let (client, _) = ephemeral_socket().await;
-    client.send_to(&make_getchallenge(), proxy_addr).await.unwrap();
+    client
+        .send_to(&make_getchallenge(), proxy_addr)
+        .await
+        .unwrap();
     let mut buf = [0u8; 1500];
     recv_timeout(&backend, &mut buf, 500, "backend recv").await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(sessions.active_count(), 1);
 
-    client.send_to(&build_channel_disconnect(100, 99, "Bye", 0), proxy_addr).await.unwrap();
+    client
+        .send_to(&build_channel_disconnect(100, 99, "Bye", 0), proxy_addr)
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(sessions.active_count(), 0, "session must be removed after client disconnect");
+    assert_eq!(
+        sessions.active_count(),
+        0,
+        "session must be removed after client disconnect"
+    );
     handle.abort();
 }
 
@@ -324,20 +364,30 @@ async fn backend_disconnect_removes_session() {
     let (sessions, proxy_addr, handle) = start_proxy(backend_addr).await;
 
     let (client, _) = ephemeral_socket().await;
-    client.send_to(&make_getchallenge(), proxy_addr).await.unwrap();
+    client
+        .send_to(&make_getchallenge(), proxy_addr)
+        .await
+        .unwrap();
     let mut buf = [0u8; 1500];
     let (_, from) = recv_timeout(&backend, &mut buf, 500, "backend recv").await;
     tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(sessions.active_count(), 1);
 
-    backend.send_to(&build_channel_disconnect(50, 49, "kick", 0), from).await.unwrap();
+    backend
+        .send_to(&build_channel_disconnect(50, 49, "kick", 0), from)
+        .await
+        .unwrap();
 
     let (len, _) = recv_timeout(&client, &mut buf, 500, "client recv disconnect").await;
     assert!(len >= 13);
     assert_eq!(buf[12] & 0x3F, 0x01, "client should receive NET_DISCONNECT");
 
     tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(sessions.active_count(), 0, "session must be removed after backend disconnect");
+    assert_eq!(
+        sessions.active_count(),
+        0,
+        "session must be removed after backend disconnect"
+    );
     handle.abort();
 }
 
@@ -360,11 +410,22 @@ async fn non_handshake_packets_rejected() {
         client.send_to(&pkt, proxy_addr).await.unwrap();
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(sessions.active_count(), 0, "no session must be created for non-handshake packets");
+    assert_eq!(
+        sessions.active_count(),
+        0,
+        "no session must be created for non-handshake packets"
+    );
 
-    client.send_to(&make_getchallenge(), proxy_addr).await.unwrap();
+    client
+        .send_to(&make_getchallenge(), proxy_addr)
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(sessions.active_count(), 1, "A2S_GETCHALLENGE must create a session");
+    assert_eq!(
+        sessions.active_count(),
+        1,
+        "A2S_GETCHALLENGE must create a session"
+    );
 
     handle.abort();
 }
@@ -393,7 +454,10 @@ async fn max_players_enforced() {
     let (c3, _) = ephemeral_socket().await;
     c3.send_to(&handshake, proxy_addr).await.unwrap();
     let result = timeout(Duration::from_millis(200), backend.recv_from(&mut buf)).await;
-    assert!(result.is_err(), "third client must be rejected at max_players");
+    assert!(
+        result.is_err(),
+        "third client must be rejected at max_players"
+    );
     assert_eq!(sessions.active_count(), 2);
 
     handle.abort();
@@ -415,7 +479,10 @@ async fn rate_limit_blocks_excess_connections() {
     tokio::time::sleep(Duration::from_millis(100)).await;
 
     let count = sessions.active_count();
-    assert_eq!(count, 2, "rate limit of 2/s must cap sessions at 2, got {count}");
+    assert_eq!(
+        count, 2,
+        "rate limit of 2/s must cap sessions at 2, got {count}"
+    );
 
     let mut buf = [0u8; 1500];
     let mut received = 0;
@@ -425,7 +492,10 @@ async fn rate_limit_blocks_excess_connections() {
             _ => break,
         }
     }
-    assert_eq!(received, 2, "backend must receive exactly 2 handshakes, got {received}");
+    assert_eq!(
+        received, 2,
+        "backend must receive exactly 2 handshakes, got {received}"
+    );
     handle.abort();
 }
 
@@ -440,7 +510,10 @@ async fn large_payload_integrity() {
     let (_sessions, proxy_addr, handle) = start_proxy(backend_addr).await;
     let (client, _) = ephemeral_socket().await;
 
-    client.send_to(&make_getchallenge(), proxy_addr).await.unwrap();
+    client
+        .send_to(&make_getchallenge(), proxy_addr)
+        .await
+        .unwrap();
     let mut buf = [0u8; 2048];
     let (_, from) = recv_timeout(&backend, &mut buf, 500, "handshake").await;
 
@@ -479,8 +552,15 @@ async fn query_forwarded_statelessly() {
 
     let (_, from) = recv_timeout(&querier, &mut buf, 500, "querier recv").await;
     assert_eq!(buf[4], OobType::S2cInfo as u8);
-    assert_eq!(from, proxy_addr, "query response must come from proxy address");
-    assert_eq!(sessions.active_count(), 0, "query must not create a session");
+    assert_eq!(
+        from, proxy_addr,
+        "query response must come from proxy address"
+    );
+    assert_eq!(
+        sessions.active_count(),
+        0,
+        "query must not create a session"
+    );
 
     handle.abort();
 }
@@ -503,16 +583,21 @@ async fn password_injection_on_connect() {
     let (backend, backend_port) = ephemeral_socket().await;
     let backend_addr: SocketAddr = format!("127.0.0.1:{backend_port}").parse().unwrap();
     let state = make_proxy_state(&[("lobby", backend_addr, true, Some("secret123"))]);
-    let (_sessions, proxy_addr, handle) =
-        start_proxy_with_state(&make_config_toml(0), state).await;
+    let (_sessions, proxy_addr, handle) = start_proxy_with_state(&make_config_toml(0), state).await;
 
     let (client, _) = ephemeral_socket().await;
     let mut buf = [0u8; 4096];
 
-    client.send_to(&make_getchallenge(), proxy_addr).await.unwrap();
+    client
+        .send_to(&make_getchallenge(), proxy_addr)
+        .await
+        .unwrap();
     recv_timeout(&backend, &mut buf, 500, "handshake").await;
 
-    client.send_to(&make_connect_packet(42, "wrong"), proxy_addr).await.unwrap();
+    client
+        .send_to(&make_connect_packet(42, "wrong"), proxy_addr)
+        .await
+        .unwrap();
     let (len, _) = recv_timeout(&backend, &mut buf, 500, "connect").await;
     assert_eq!(
         extract_password_from_connect(&buf[..len]).unwrap(),
@@ -531,10 +616,16 @@ async fn no_password_passthrough() {
     let (client, _) = ephemeral_socket().await;
     let mut buf = [0u8; 4096];
 
-    client.send_to(&make_getchallenge(), proxy_addr).await.unwrap();
+    client
+        .send_to(&make_getchallenge(), proxy_addr)
+        .await
+        .unwrap();
     recv_timeout(&backend, &mut buf, 500, "handshake").await;
 
-    client.send_to(&make_connect_packet(42, "mypass"), proxy_addr).await.unwrap();
+    client
+        .send_to(&make_connect_packet(42, "mypass"), proxy_addr)
+        .await
+        .unwrap();
     let (len, _) = recv_timeout(&backend, &mut buf, 500, "connect").await;
     assert_eq!(
         extract_password_from_connect(&buf[..len]).unwrap(),
@@ -560,25 +651,38 @@ async fn graceful_shutdown_disconnects_clients() {
     let proxy = Proxy::new(config, sessions.clone(), state).await.unwrap();
     let proxy_addr = proxy.listener().local_addr().unwrap();
     let listener = proxy.listener();
-    let handle = tokio::spawn(async move { proxy.run().await.ok(); });
+    let handle = tokio::spawn(async move {
+        proxy.run().await.ok();
+    });
     tokio::time::sleep(Duration::from_millis(10)).await;
 
     let (client_a, _) = ephemeral_socket().await;
     let (client_b, _) = ephemeral_socket().await;
     let mut buf = [0u8; 1500];
 
-    client_a.send_to(&make_getchallenge(), proxy_addr).await.unwrap();
+    client_a
+        .send_to(&make_getchallenge(), proxy_addr)
+        .await
+        .unwrap();
     recv_timeout(&backend, &mut buf, 500, "backend A").await;
-    client_b.send_to(&make_getchallenge(), proxy_addr).await.unwrap();
+    client_b
+        .send_to(&make_getchallenge(), proxy_addr)
+        .await
+        .unwrap();
     recv_timeout(&backend, &mut buf, 500, "backend B").await;
     assert_eq!(sessions.active_count(), 2);
 
     // Simulate graceful shutdown: disconnect each client then remove sessions.
     for addr in sessions.all_client_addrs() {
         if let Some(session) = sessions.get_session(&addr) {
-            let out_seq = session.channel.last_backend_seq
-                .load(std::sync::atomic::Ordering::Relaxed).wrapping_add(1);
-            let in_ack = session.channel.last_client_seq
+            let out_seq = session
+                .channel
+                .last_backend_seq
+                .load(std::sync::atomic::Ordering::Relaxed)
+                .wrapping_add(1);
+            let in_ack = session
+                .channel
+                .last_client_seq
                 .load(std::sync::atomic::Ordering::Relaxed);
             let pkt = build_channel_disconnect(out_seq, in_ack, "Proxy shutting down", 0);
             let _ = listener.send_to(&pkt, addr).await;
@@ -587,7 +691,11 @@ async fn graceful_shutdown_disconnects_clients() {
     }
     handle.abort();
 
-    assert_eq!(sessions.active_count(), 0, "all sessions must be removed on shutdown");
+    assert_eq!(
+        sessions.active_count(),
+        0,
+        "all sessions must be removed on shutdown"
+    );
 
     let (len_a, _) = recv_timeout(&client_a, &mut buf, 500, "client A disconnect").await;
     assert!(len_a > 9, "client A should receive a disconnect packet");

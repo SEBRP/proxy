@@ -6,14 +6,11 @@ use anyhow::{Context, Result};
 use tokio::net::UdpSocket;
 use tracing::{debug, info, warn};
 
+use crate::constants::{RETRY_COPIES, RETRY_INTERVAL};
 use crate::protocol::build_retry_command;
-use crate::state::ProxyState;
+use crate::retry_send::send_with_retries;
 use crate::session::SessionStore;
-
-/// How many copies of the retry packet to send (UDP loss tolerance).
-/// CNetChan deduplicates by sequence number so repeats are harmless.
-const RETRY_COPIES: u32 = 3;
-const RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+use crate::state::ProxyState;
 
 #[derive(Clone, Debug)]
 pub struct TransferEngine {
@@ -23,11 +20,7 @@ pub struct TransferEngine {
 }
 
 impl TransferEngine {
-    pub fn new(
-        sessions: SessionStore,
-        listener: Arc<UdpSocket>,
-        state: Arc<ProxyState>,
-    ) -> Self {
+    pub fn new(sessions: SessionStore, listener: Arc<UdpSocket>, state: Arc<ProxyState>) -> Self {
         Self {
             sessions,
             listener,
@@ -93,9 +86,6 @@ impl TransferEngine {
             .set_transfer_intent(client_addr.ip(), new_backend_name.clone());
 
         // Craft the retry command packet.
-        // out_seq = last_backend_seq + 1 so the client accepts it as the
-        // next packet in the sequence.
-        // in_ack = last_client_seq to echo what we last saw from the client.
         let retry_seq = last_backend_seq.wrapping_add(1);
         let retry_pkt = build_retry_command(retry_seq, last_client_seq, challenge);
 
@@ -104,15 +94,14 @@ impl TransferEngine {
         self.sessions.set_pending_retry(&client_addr, true);
 
         // Send multiple copies to tolerate UDP loss.
-        for i in 0..RETRY_COPIES {
-            self.listener
-                .send_to(&retry_pkt, client_addr)
-                .await
-                .context("Failed to send retry command to client")?;
-            if i + 1 < RETRY_COPIES {
-                tokio::time::sleep(RETRY_INTERVAL).await;
-            }
-        }
+        send_with_retries(
+            &self.listener,
+            client_addr,
+            &retry_pkt,
+            RETRY_COPIES,
+            RETRY_INTERVAL,
+        )
+        .await;
 
         info!(
             "Sent retry command to {} (seq={}, {}x) — target: {}",

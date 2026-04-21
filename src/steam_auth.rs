@@ -26,12 +26,7 @@ use tokio::net::UdpSocket;
 use tracing::{debug, error, info, warn};
 
 use crate::config::Config;
-
-/// How often we pump Steam callbacks and update the hostname.
-const CALLBACK_INTERVAL: Duration = Duration::from_millis(100);
-
-/// How often we refresh the hostname (player count may change).
-const HOSTNAME_UPDATE_INTERVAL: Duration = Duration::from_secs(5);
+use crate::constants::{STEAM_CALLBACK_INTERVAL, STEAM_HOSTNAME_UPDATE_INTERVAL};
 
 /// Status of the Steam auth subsystem, displayed in the TUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -442,7 +437,7 @@ fn steam_auth_thread(
         }
 
         // Periodically update the hostname with live player count.
-        if hostname_timer.elapsed() >= HOSTNAME_UPDATE_INTERVAL {
+        if hostname_timer.elapsed() >= STEAM_HOSTNAME_UPDATE_INTERVAL {
             hostname_timer = std::time::Instant::now();
 
             let current_players = handle.inner.player_count.load(Ordering::Relaxed);
@@ -464,7 +459,7 @@ fn steam_auth_thread(
             }
         }
 
-        std::thread::sleep(CALLBACK_INTERVAL);
+        std::thread::sleep(STEAM_CALLBACK_INTERVAL);
     }
 
     // Shutdown: de-advertise and drop the Server (triggers

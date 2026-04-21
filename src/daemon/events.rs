@@ -3,11 +3,11 @@ use std::sync::Arc;
 use tokio::net::UdpSocket;
 use tracing::{debug, info, warn};
 
-use crate::daemon::reporting::disconnect_backend_clients;
 use crate::daemon::DaemonClientHandle;
+use crate::daemon::reporting::disconnect_backend_clients;
 use crate::proto;
-use crate::state::{BackendServerInfo, OtherProxy, ProxyState, RoutingRuleEntry};
 use crate::session::SessionStore;
+use crate::state::{BackendServerInfo, OtherProxy, ProxyState, RoutingRuleEntry};
 use crate::transfer::TransferEngine;
 
 pub async fn handle_event(
@@ -39,10 +39,8 @@ pub async fn handle_event(
         proto::proxy_event::Event::ServerRemoved(update) => {
             info!("Daemon event: ServerRemovedUpdate {}", update.server_id);
             if let Some(removed) = state.remove_server(&update.server_id) {
-                disconnect_backend_clients(
-                    sessions, listener, removed.address, &update.server_id,
-                )
-                .await;
+                disconnect_backend_clients(sessions, listener, removed.address, &update.server_id)
+                    .await;
             }
         }
 
@@ -176,7 +174,10 @@ pub fn apply_full_config(state: &ProxyState, config: &proto::ProxyConfig) {
 
     info!(
         "Applied full config: {} servers, default='{}', {} routing rules, {} other proxies",
-        server_count, config.default_server_id, rule_count, config.proxies.len()
+        server_count,
+        config.default_server_id,
+        rule_count,
+        config.proxies.len()
     );
 }
 
