@@ -59,6 +59,15 @@ impl TransferIntentStore {
         self.inner
             .retain(|_, intent| intent.created_at.elapsed() < max_age);
     }
+
+    /// Remove all intents targeting `server_name` (e.g. when that backend goes offline).
+    /// Returns the number of removed intents.
+    pub fn remove_by_target(&self, server_name: &str) -> usize {
+        let before = self.inner.len();
+        self.inner
+            .retain(|_, intent| intent.target_server_name != server_name);
+        before - self.inner.len()
+    }
 }
 
 impl Default for TransferIntentStore {

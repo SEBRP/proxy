@@ -157,6 +157,11 @@ impl SessionStore {
         self.transfer_intents.expire(max_age);
     }
 
+    /// Remove all transfer intents targeting a specific backend (e.g. when it goes offline).
+    pub fn remove_transfer_intents_for(&self, server_name: &str) -> usize {
+        self.transfer_intents.remove_by_target(server_name)
+    }
+
     pub fn remove(&self, client_addr: &SocketAddr) -> Option<Session> {
         self.inner.remove(client_addr).map(|(_, s)| {
             let duration = Instant::now().duration_since(s.connected_at).as_secs_f64();
@@ -194,7 +199,6 @@ impl SessionStore {
     pub fn expire_inactive(
         &self,
         timeout: std::time::Duration,
-        _transfer_timeout: std::time::Duration,
     ) -> Vec<(SocketAddr, Session)> {
         let now = Instant::now();
 

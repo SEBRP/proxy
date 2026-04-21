@@ -122,7 +122,7 @@ pub async fn run_worker(ctx: WorkerContext) -> Result<()> {
                 };
 
                 if !handled_by_steam {
-                    handle_stateless_query(&listener, &state, &query_socket, data, src_addr).await;
+                    handle_stateless_query(&listener, &state, &query_socket, data, src_addr);
                     metrics::counter!("queries_handled_total", "handler" => "backend").increment(1);
                 } else {
                     metrics::counter!("queries_handled_total", "handler" => "steam").increment(1);
