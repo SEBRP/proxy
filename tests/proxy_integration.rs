@@ -292,7 +292,7 @@ async fn session_timeout_reaping() {
     }
 
     tokio::time::sleep(Duration::from_millis(50)).await;
-    let expired = sessions.expire_inactive(Duration::from_millis(10), Duration::from_millis(10));
+    let expired = sessions.expire_inactive(Duration::from_millis(10));
     assert_eq!(expired.len(), 1);
     assert_eq!(sessions.active_count(), 0);
     handle.abort();
@@ -318,7 +318,7 @@ async fn reconnect_after_reap() {
     }
 
     tokio::time::sleep(Duration::from_millis(50)).await;
-    sessions.expire_inactive(Duration::from_millis(10), Duration::from_millis(10));
+    sessions.expire_inactive(Duration::from_millis(10));
     assert_eq!(sessions.active_count(), 0);
 
     client.send_to(&handshake, proxy_addr).await.unwrap();
