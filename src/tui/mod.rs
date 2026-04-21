@@ -1,5 +1,3 @@
-// The old `app` module is replaced by individual files.
-// We keep the name `app` as a re-export module for `render.rs` backward compat.
 mod kick_popup;
 mod mapping_row;
 mod panel;
