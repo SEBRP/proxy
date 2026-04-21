@@ -22,9 +22,7 @@ pub fn spawn_reaper(
             interval.tick().await;
             let cfg = config.load();
             let timeout = Duration::from_secs(cfg.proxy.session_timeout);
-            // transfer_timeout no longer needed — phases carry their own deadlines.
-            let transfer_timeout = Duration::from_secs(cfg.proxy.transfer_intent_ttl);
-            let expired = sessions.expire_inactive(timeout, transfer_timeout);
+            let expired = sessions.expire_inactive(timeout);
             if !expired.is_empty() {
                 tracing::info!("Reaped {} inactive session(s)", expired.len());
                 metrics::counter!("sessions_reaped_total").increment(expired.len() as u64);

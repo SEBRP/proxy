@@ -4,8 +4,7 @@ use crate::constants::HANDSHAKE_DEADLINE;
 
 /// The lifecycle phase of a player session.
 ///
-/// Each phase that has a natural deadline carries it inline, eliminating the
-/// need for scattered `AtomicBool` flags and `channel_challenge == 0` sentinels.
+/// Each phase that has a natural deadline carries it inline
 /// Transitions are:
 ///
 /// ```text

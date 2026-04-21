@@ -221,8 +221,16 @@ pub async fn create_session(
     Ok(())
 }
 
-/// Forward a stateless A2S query to the default backend and relay the response.
-pub async fn handle_stateless_query(
+/// Forward a stateless A2S query (A2S_PLAYER, A2S_RULES) to the default
+/// backend and relay the response.  A2S_INFO is handled separately by the
+/// proxy itself when Steam auth is configured.
+///
+/// If no default server is available the query is silently dropped — the
+/// querier sees a normal UDP timeout, identical to an offline server.
+///
+/// Spawns a background task so the worker can continue processing packets
+/// without blocking on the backend's response (up to 2 s timeout).
+pub fn handle_stateless_query(
     listener: &Arc<UdpSocket>,
     state: &Arc<ProxyState>,
     query_socket: &Arc<UdpSocket>,
@@ -238,36 +246,42 @@ pub async fn handle_stateless_query(
     };
     let backend_addr = default.address;
 
-    if let Err(e) = query_socket.send_to(data, backend_addr).await {
-        debug!("Failed to forward query to backend: {}", e);
-        metrics::counter!("query_socket_errors_total").increment(1);
-        return;
-    }
+    let listener = listener.clone();
+    let query_socket = query_socket.clone();
+    let data = data.to_vec();
 
-    let mut resp_buf = [0u8; MAX_PACKET_SIZE];
-    let proxy_port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
-
-    match tokio::time::timeout(
-        std::time::Duration::from_secs(2),
-        query_socket.recv_from(&mut resp_buf),
-    )
-    .await
-    {
-        Ok(Ok((len, _from))) => {
-            if oob_type(&resp_buf[..len]) == Some(OobType::S2cInfo) {
-                rewrite_info_port(&mut resp_buf[..len], proxy_port);
-            }
-            if let Err(e) = listener.send_to(&resp_buf[..len], querier).await {
-                debug!("Failed to relay query response to {}: {}", querier, e);
-            }
-            metrics::counter!("queries_relayed_total").increment(1);
-        }
-        Ok(Err(e)) => {
-            debug!("Query relay recv error: {}", e);
+    tokio::spawn(async move {
+        if let Err(e) = query_socket.send_to(&data, backend_addr).await {
+            debug!("Failed to forward query to backend: {}", e);
             metrics::counter!("query_socket_errors_total").increment(1);
+            return;
         }
-        Err(_) => {
-            debug!("Query relay timeout for {} from {}", backend_addr, querier);
+
+        let mut resp_buf = [0u8; MAX_PACKET_SIZE];
+        let proxy_port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
+
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            query_socket.recv_from(&mut resp_buf),
+        )
+        .await
+        {
+            Ok(Ok((len, _from))) => {
+                if oob_type(&resp_buf[..len]) == Some(OobType::S2cInfo) {
+                    rewrite_info_port(&mut resp_buf[..len], proxy_port);
+                }
+                if let Err(e) = listener.send_to(&resp_buf[..len], querier).await {
+                    debug!("Failed to relay query response to {}: {}", querier, e);
+                }
+                metrics::counter!("queries_relayed_total").increment(1);
+            }
+            Ok(Err(e)) => {
+                debug!("Query relay recv error: {}", e);
+                metrics::counter!("query_socket_errors_total").increment(1);
+            }
+            Err(_) => {
+                debug!("Query relay timeout for {} from {}", backend_addr, querier);
+            }
         }
-    }
+    });
 }
