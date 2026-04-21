@@ -14,6 +14,16 @@ pub async fn disconnect_backend_clients(
     backend_addr: std::net::SocketAddr,
     backend_name: &str,
 ) {
+    // Clear any transfer intents pointing to this backend so reconnecting
+    // clients don't get routed into a dead server.
+    let cleared = sessions.remove_transfer_intents_for(backend_name);
+    if cleared > 0 {
+        info!(
+            "Cleared {} transfer intent(s) targeting offline backend '{}'",
+            cleared, backend_name
+        );
+    }
+
     let clients = sessions.sessions_for_backend(backend_addr);
     if clients.is_empty() {
         return;

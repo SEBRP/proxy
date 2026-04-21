@@ -14,6 +14,6 @@ pub struct MappingRow {
 pub enum MappingKind {
     /// Active session — stays as long as the player is connected.
     Session,
-    /// Cached known-player entry — persists 2h after disconnect.
+    /// Cached known-player entry — persists after disconnect for configured time length (constants.rs)
     Cached,
 }
