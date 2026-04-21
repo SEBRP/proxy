@@ -196,10 +196,7 @@ impl SessionStore {
     /// - `Active` sessions are reaped when `last_activity` exceeds `timeout`.
     ///
     /// Returns the removed sessions so the caller can send disconnect packets.
-    pub fn expire_inactive(
-        &self,
-        timeout: std::time::Duration,
-    ) -> Vec<(SocketAddr, Session)> {
+    pub fn expire_inactive(&self, timeout: std::time::Duration) -> Vec<(SocketAddr, Session)> {
         let now = Instant::now();
 
         let mut to_remove = Vec::new();
