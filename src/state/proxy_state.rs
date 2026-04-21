@@ -8,57 +8,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 
-/// Information about a backend game server.
-/// All servers in `ProxyState` are implicitly online — when a server goes
-/// offline the daemon sends `ServerRemovedUpdate` and the proxy removes it.
-#[derive(Debug, Clone)]
-pub struct BackendServerInfo {
-    pub server_id: String,
-    pub address: SocketAddr,
-    pub max_players: i32,
-    pub player_count: i32,
-    pub bot_count: i32,
-    pub password: Option<String>,
-}
-
-/// Minimum number of slots always reserved for bots on every game server.
-/// The proxy will never route players into these slots, even if fewer bots
-/// are actually present.  Adjust once real-world bot counts are known.
-const BOT_SLOT_RESERVE: i32 = 15;
-
-impl BackendServerInfo {
-    /// Effective slots reserved for bots: whichever is larger — the hard
-    /// minimum or the actual bot count reported by the server.
-    pub fn bot_reserve(&self) -> i32 {
-        self.bot_count.max(BOT_SLOT_RESERVE)
-    }
-
-    /// Slots available for real players, never negative.
-    pub fn free_slots(&self) -> i32 {
-        (self.max_players - self.bot_reserve() - self.player_count).max(0)
-    }
-
-    /// Player-visible capacity (max minus the bot reserve).
-    pub fn effective_max(&self) -> i32 {
-        (self.max_players - self.bot_reserve()).max(0)
-    }
-}
-
-/// Another proxy instance in the network (used for rejection messages).
-#[derive(Debug, Clone)]
-pub struct OtherProxy {
-    pub proxy_id: String,
-    pub address: String,
-}
-
-/// Routing rule entry from the daemon.
-#[derive(Debug, Clone)]
-pub struct RoutingRuleEntry {
-    pub steam_id_64: String,
-    pub target_server_id: String,
-    pub priority: i32,
-    pub ttl_seconds: i64,
-}
+use super::backend_server_info::BackendServerInfo;
+use super::other_proxy::OtherProxy;
+use super::routing_rule_entry::RoutingRuleEntry;
 
 /// Shared state for the proxy, populated by the daemon gRPC client.
 /// Thread-safe, lock-free reads.

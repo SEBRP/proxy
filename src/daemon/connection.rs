@@ -7,14 +7,13 @@ use tonic::transport::{Certificate, Channel, ClientTlsConfig, Identity};
 use tracing::{debug, info, warn};
 
 use crate::config::{Config, DaemonConfig};
+use crate::constants::DAEMON_RECONNECT_DELAY;
 use crate::proto;
 use crate::session::SessionStore;
 use crate::transfer::TransferEngine;
 
 use super::events::{apply_full_config, event_type_label, handle_event};
 use super::{ClientReport, DaemonClientHandle, DaemonClientStatus};
-
-const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 
 pub(crate) async fn daemon_client_loop(
     handle: DaemonClientHandle,
@@ -52,11 +51,11 @@ pub(crate) async fn daemon_client_loop(
 
         info!(
             "Daemon client: reconnecting in {}s",
-            RECONNECT_DELAY.as_secs()
+            DAEMON_RECONNECT_DELAY.as_secs()
         );
 
         // Interruptible sleep so we can stop quickly.
-        let deadline = tokio::time::Instant::now() + RECONNECT_DELAY;
+        let deadline = tokio::time::Instant::now() + DAEMON_RECONNECT_DELAY;
         loop {
             if handle.is_stop_requested() {
                 return;
@@ -137,11 +136,8 @@ async fn connect_and_run(
     let mut report_client = client.clone();
     let report_session_id = session_id.clone();
 
-    let transfer_engine = TransferEngine::new(
-        sessions.clone(),
-        listener.clone(),
-        handle.state().clone(),
-    );
+    let transfer_engine =
+        TransferEngine::new(sessions.clone(), listener.clone(), handle.state().clone());
 
     // ── Event loop ───────────────────────────────────────────────────
     loop {
@@ -214,8 +210,7 @@ async fn build_channel(cfg: &DaemonConfig) -> anyhow::Result<Channel> {
             .identity(Identity::from_pem(cert_pem, key_pem))
             .domain_name(&tls.server_name);
 
-        Channel::from_shared(format!("https://{}", cfg.address))?
-            .tls_config(tls_config)?
+        Channel::from_shared(format!("https://{}", cfg.address))?.tls_config(tls_config)?
     } else {
         Channel::from_shared(format!("http://{}", cfg.address))?
     };

@@ -5,10 +5,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=proto/proxy.proto");
     println!("cargo:rerun-if-changed=build.rs");
 
-    let file_descriptors = protox::compile(
-        &["proxy.proto"],
-        &[proto_dir.to_str().unwrap()],
-    )?;
+    let file_descriptors = protox::compile(&["proxy.proto"], &[proto_dir.to_str().unwrap()])?;
 
     // Proxy is a gRPC client — only generate client stubs.
     tonic_prost_build::configure()

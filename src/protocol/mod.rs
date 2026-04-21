@@ -1,9 +1,14 @@
 mod bits;
+mod net_message;
+mod oob_type;
 mod packet;
 mod packet_builder;
+mod packet_flags;
+mod packet_type;
 mod types;
 
 // Re-export public API explicitly so the module surface is clear.
+pub use bits::{BitWriter, read_channel_challenge};
 pub use packet::{
     classify, describe_packet, extract_connect_payload, extract_steam_id_64,
     extract_steam_id_64_from_packet, hex_prefix, inject_connect_password, oob_type,
@@ -15,7 +20,6 @@ pub use packet_builder::{
     build_retry_command, build_s2c_challenge, extract_connect_challenge,
     extract_getchallenge_client_challenge,
 };
-pub use bits::{BitWriter, read_channel_challenge};
 pub use types::{
     CONNECT_STRINGS_OFFSET, EDF_PORT, MAX_PACKET_SIZE, NETMSG_TYPE_BITS, NetMessage, OOB_HEADER,
     OobType, Packet, PacketFlags, S2C_MAGICVERSION, SPLIT_HEADER,
