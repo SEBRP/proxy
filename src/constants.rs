@@ -46,7 +46,10 @@ pub const HANDSHAKE_DEADLINE: Duration = Duration::from_secs(30);
 /// C2S_CONNECT, after which the session is zombie.
 pub const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
 
-/// Default transfer deadline — client must reconnect within this window.
+/// Safety-net deadline for the `Transferring` phase — if the client never
+/// disconnects after receiving the retry packet, the session is reaped.
+/// Must be ≤ `proxy.transfer_intent_ttl` so the session is gone before the
+/// routing intent expires.  Default matches the intent TTL default (30 s).
 pub const TRANSFER_DEADLINE: Duration = Duration::from_secs(30);
 
 // ── Rate limiter ────────────────────────────────────────────────────

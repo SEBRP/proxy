@@ -170,6 +170,11 @@ impl SessionStore {
             let phase_label = s.phase.lock().unwrap().label();
             metrics::gauge!("session_phase_total", "phase" => phase_label).decrement(1.0);
             self.update_gauges();
+            // If this was the last session for this backend, zero out its gauge
+            // so Prometheus doesn't retain the stale non-zero value.
+            if !self.inner.iter().any(|e| e.value().backend_name == s.backend_name) {
+                metrics::gauge!("sessions_active_per_server", "server" => s.backend_name.clone()).set(0.0);
+            }
             // Start the known-player TTL countdown on disconnect.
             if let Some(ref routing) = **self.routing.load() {
                 routing.mark_disconnected(&client_addr.ip());

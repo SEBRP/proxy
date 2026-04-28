@@ -123,7 +123,7 @@ graph TB
 | **Relay Workers** | `recv_from` / `send_to` loop per packet. Multiple workers share the listener socket via `tokio`. Backend→client relay is handled by `spawn_backend_relay` (`src/relay.rs`), shared between initial connections and post-transfer relays. |
 | **Session Store** | Concurrent `DashMap` mapping client addresses to backend sockets and auth tickets. |
 | **OOB Handler** | Detects connectionless packets (4-byte `0xFFFFFFFF` prefix). Routes queries statelessly, creates sessions on `A2S_GETCHALLENGE`. Checks transfer intents on reconnect. |
-| **Transfer Engine** | Injects `NET_StringCmd("retry")` into the client's channel stream. Stores transfer intent (SteamID → target backend) with TTL. On reconnect, routes to target and injects backend password. |
+| **Transfer Engine** | Injects `NET_StringCmd("retry")` into the client's channel stream. Stores transfer intent (client IP → target backend) with TTL. On reconnect, routes to target and injects backend password. Note: clients sharing an IP (NAT) may collide — only the most recent intent per IP is retained. |
 | **Rate Limiter** | Per-IP sliding window rate limiter on new connection handshakes (`src/rate_limiter.rs`). |
 | **Daemon Client** | gRPC client connecting to the MultiServer daemon (`src/daemon/`). Receives server list, routing rules, transfer commands, and health status. Reports real client IPs back to the daemon. Auto-reconnects with 5s backoff; cached state preserved during disconnects. |
 | **TUI** | Interactive terminal dashboard (ratatui) showing servers, players, and logs. Transfers can be triggered from the player list. Falls back to headless mode when no TTY is detected. |

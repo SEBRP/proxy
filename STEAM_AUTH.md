@@ -50,7 +50,7 @@ Transfer request arrives (e.g. from backend Lua via daemon)
   │     - out_seq: raw_seq + 1 (so client accepts it)
   │     - in_ack:  last_client_seq (echo what we last saw)
   │     - challenge: channel challenge from session
-  │   Sends 3 copies (50ms apart) to the client via proxy listener socket
+  │   Sends `RETRY_COPIES` copies (`RETRY_INTERVAL` apart) to the client via proxy listener socket
   │   Sets channel.pending_retry = true
   │
   ├─ While pending_retry (brief window until client disconnects):

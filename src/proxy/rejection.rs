@@ -1,4 +1,4 @@
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -26,7 +26,7 @@ type Entry = (i32, i32, Instant, String);
 /// This prevents trivially spoofed C2S_CONNECT from triggering the popup.
 #[derive(Clone)]
 pub struct RejectionHandler {
-    pending: Arc<DashMap<IpAddr, Entry>>,
+    pending: Arc<DashMap<SocketAddr, Entry>>,
 }
 
 impl RejectionHandler {
@@ -49,7 +49,7 @@ impl RejectionHandler {
         let client_challenge = extract_getchallenge_client_challenge(data).unwrap_or(0);
         let server_challenge = Self::gen_challenge(src_addr, client_challenge);
         self.pending.insert(
-            src_addr.ip(),
+            src_addr,
             (server_challenge, client_challenge, Instant::now(), msg),
         );
 
@@ -66,7 +66,7 @@ impl RejectionHandler {
         src_addr: SocketAddr,
         data: &[u8],
     ) -> bool {
-        let Some(entry) = self.pending.get(&src_addr.ip()) else {
+        let Some(entry) = self.pending.get(&src_addr) else {
             return false;
         };
         let (server_challenge, client_challenge, issued_at, ref msg) = *entry;
@@ -74,13 +74,13 @@ impl RejectionHandler {
         drop(entry);
 
         if issued_at.elapsed() >= OFFLINE_CHALLENGE_TTL {
-            self.pending.remove(&src_addr.ip());
+            self.pending.remove(&src_addr);
             return false;
         }
 
         if let Some(echoed) = extract_connect_challenge(data) {
             if echoed == server_challenge {
-                self.pending.remove(&src_addr.ip());
+                self.pending.remove(&src_addr);
                 let reject = build_oob_reject_with_challenge(client_challenge, &msg);
                 let _ = listener.send_to(&reject, src_addr).await;
                 tracing::info!("Sent reject popup to {}: {}", src_addr, msg);
