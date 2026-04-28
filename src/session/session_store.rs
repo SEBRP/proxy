@@ -166,6 +166,8 @@ impl SessionStore {
         self.inner.remove(client_addr).map(|(_, s)| {
             let duration = Instant::now().duration_since(s.connected_at).as_secs_f64();
             metrics::histogram!("session_duration_seconds").record(duration);
+            let phase_label = s.phase.lock().unwrap().label();
+            metrics::gauge!("session_phase_total", "phase" => phase_label).decrement(1.0);
             self.update_gauges();
             // Start the known-player TTL countdown on disconnect.
             if let Some(ref routing) = **self.routing.load() {
