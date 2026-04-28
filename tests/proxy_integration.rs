@@ -149,18 +149,28 @@ fn make_channel_packet(seq: u32, ack: u32, payload: &[u8]) -> Vec<u8> {
     pkt
 }
 
-/// Build a fake C2S_CONNECT OOB packet.
+/// Build a fake C2S_CONNECT OOB packet with a well-formed auth ticket so
+/// `extract_steam_id_64_from_packet` succeeds.
 fn make_connect_packet(challenge: i32, password: &str) -> Vec<u8> {
+    // A fake but structurally valid Steam auth ticket: SteamID64 at offset 0
+    // followed by padding to reach the minimum length of 12 bytes.
+    let steam_id: u64 = 0x0110000100000001; // universe=1, type=1, instance=1, id=1
+    let mut ticket = Vec::with_capacity(12);
+    ticket.extend_from_slice(&steam_id.to_le_bytes()); // 8 bytes
+    ticket.extend_from_slice(&[0u8; 4]);               // 4 bytes padding → total 12
+
     let mut pkt = Vec::from(OOB_HEADER);
     pkt.push(OobType::C2sConnect as u8);
     pkt.extend_from_slice(&24i32.to_le_bytes()); // protocol version
-    pkt.extend_from_slice(&3i32.to_le_bytes()); // auth protocol (STEAM)
+    pkt.extend_from_slice(&3i32.to_le_bytes());  // auth protocol (STEAM)
     pkt.extend_from_slice(&challenge.to_le_bytes());
-    pkt.extend_from_slice(&0i32.to_le_bytes()); // client challenge
+    pkt.extend_from_slice(&0i32.to_le_bytes());  // client challenge
     pkt.extend_from_slice(b"player_name\0");
     pkt.extend_from_slice(password.as_bytes());
     pkt.push(0);
-    pkt.extend_from_slice(b"fake_auth_ticket");
+    pkt.extend_from_slice(b"24\0");              // game_version\0
+    pkt.extend_from_slice(&(ticket.len() as u16).to_le_bytes()); // ticket_len u16 LE
+    pkt.extend_from_slice(&ticket);
     pkt
 }
 
