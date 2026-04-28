@@ -67,7 +67,7 @@ pub async fn run_worker(ctx: WorkerContext) -> Result<()> {
 
         // ── Known client ─────────────────────────────────────────────────────
         if sessions.contains(&src_addr) {
-            handle_known_client(id, &sessions, &state, &routing, data, src_addr).await?;
+            handle_known_client(id, &listener, &sessions, &state, &routing, data, src_addr).await?;
             continue;
         }
 

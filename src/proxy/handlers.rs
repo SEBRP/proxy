@@ -10,9 +10,9 @@ use tracing::{debug, info, warn};
 use crate::constants::CONNECT_DEADLINE;
 use crate::daemon::DaemonClientHandle;
 use crate::protocol::{
-    MAX_PACKET_SIZE, OobType, Packet, classify, describe_packet, extract_steam_id_64_from_packet,
-    hex_prefix, inject_connect_password, oob_type, read_ack, read_seq, rewrite_info_port,
-    sniff_disconnect, write_ack,
+    MAX_PACKET_SIZE, OobType, Packet, build_oob_reject_with_challenge, classify, describe_packet,
+    extract_steam_id_64_from_packet, hex_prefix, inject_connect_password, oob_type, read_ack,
+    read_seq, rewrite_info_port, sniff_disconnect, write_ack,
 };
 use crate::relay::spawn_backend_relay;
 use crate::routing::{self, RouteReason, RoutingState};
@@ -22,6 +22,7 @@ use crate::state::ProxyState;
 /// Process a packet from a known (already-connected) client.
 pub async fn handle_known_client(
     worker_id: usize,
+    listener: &Arc<UdpSocket>,
     sessions: &SessionStore,
     state: &Arc<ProxyState>,
     routing: &RoutingState,
@@ -98,11 +99,16 @@ pub async fn handle_known_client(
                 }
             } else {
                 warn!(
-                    "Failed to extract SteamID64 from {} ({} byte packet) — routing to default",
+                    "Failed to extract SteamID64 from {} ({} byte packet) — rejecting",
                     src_addr,
                     data.len(),
                 );
                 metrics::counter!("steamid_extractions_total", "result" => "fail").increment(1);
+                let reject = build_oob_reject_with_challenge(0, "Connection error: invalid auth ticket.");
+                let _ = listener.send_to(&reject, src_addr).await;
+                sessions.remove(&src_addr);
+                metrics::counter!("disconnects_total", "reason" => "invalid_auth_ticket").increment(1);
+                return Ok(());
             }
 
             if let Some(backend_addr) = sessions.get_backend_addr(&src_addr) {
