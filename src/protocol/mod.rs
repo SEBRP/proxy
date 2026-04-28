@@ -24,10 +24,7 @@ pub use types::{
     OobType, Packet, PacketFlags, S2C_MAGICVERSION, SPLIT_HEADER,
 };
 
-// Test-only: these validate protocol logic but are not called in production code paths.
-#[cfg(test)]
 pub use packet::{
     extract_connect_payload, parse_challenge_response, rejection_reason, replace_connect_password,
 };
-#[cfg(test)]
 pub use types::{NetMessage, NETMSG_TYPE_BITS};
