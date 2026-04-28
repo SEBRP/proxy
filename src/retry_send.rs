@@ -11,8 +11,6 @@ use tokio::net::UdpSocket;
 
 /// Send `packet` to `dest` via `socket` exactly `copies` times,
 /// sleeping `interval` between each send.
-///
-/// Returns an error immediately if any send fails.
 pub async fn send_with_retries(
     socket: &UdpSocket,
     dest: SocketAddr,
@@ -26,5 +24,6 @@ pub async fn send_with_retries(
             tokio::time::sleep(interval).await;
         }
     }
+
     Ok(())
 }

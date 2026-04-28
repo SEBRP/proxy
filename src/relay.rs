@@ -77,7 +77,9 @@ pub fn spawn_backend_relay(
                             channel.last_backend_seq.store(raw_seq, Ordering::Release);
 
                             // Capture the netchannel challenge from the
-                            // first packet that carries one.
+                            // first packet that carries one, then perform the
+                            // phase transition that is appropriate for the
+                            // current session state.
                             if channel.channel_challenge.load(Ordering::Relaxed) == 0 {
                                 if let Some(chal) = read_channel_challenge(pkt) {
                                     if channel
@@ -151,6 +153,7 @@ pub fn spawn_backend_relay(
 
                             // Report client connect to the daemon once we see
                             // the first channel packet and have a SteamID.
+                            // Transition Connecting → Active here.
                             // Decoupled from challenge capture — the challenge
                             // flag may not be present on early packets.
                             {
