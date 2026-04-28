@@ -99,7 +99,8 @@ impl TransferEngine {
             RETRY_COPIES,
             RETRY_INTERVAL,
         )
-        .await;
+        .await
+        .with_context(|| format!("Failed to send retry command to {}", client_addr))?;
 
         info!(
             "Sent retry command to {} (seq={}, {}x) — target: {}",

@@ -11,17 +11,20 @@ use tokio::net::UdpSocket;
 
 /// Send `packet` to `dest` via `socket` exactly `copies` times,
 /// sleeping `interval` between each send.
+///
+/// Returns an error immediately if any send fails.
 pub async fn send_with_retries(
     socket: &UdpSocket,
     dest: SocketAddr,
     packet: &[u8],
     copies: u32,
     interval: Duration,
-) {
+) -> std::io::Result<()> {
     for i in 0..copies {
-        let _ = socket.send_to(packet, dest).await;
+        socket.send_to(packet, dest).await?;
         if i + 1 < copies {
             tokio::time::sleep(interval).await;
         }
     }
+    Ok(())
 }

@@ -597,7 +597,8 @@
         }
       },
       "targets": [
-        { "expr": "increase(routing_redirects_total{instance=~\"$instance\"}[1m])", "legendFormat": "{{target}}" }
+        { "expr": "increase(routing_redirects_total{instance=~\"$instance\"}[1m])", "legendFormat": "{{target}} (ok)" },
+        { "expr": "increase(routing_redirect_send_errors_total{instance=~\"$instance\"}[1m])", "legendFormat": "{{target}} (send error)" }
       ]
     },
     {

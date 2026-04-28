@@ -142,16 +142,28 @@ pub fn spawn_backend_relay(
                                                 build_retry_command(retry_seq, client_seq, chal);
 
                                             channel.pending_retry.store(true, Ordering::Release);
-                                            send_with_retries(
+                                            match send_with_retries(
                                                 &listener,
                                                 client_addr,
                                                 &retry_pkt,
                                                 RETRY_COPIES,
                                                 RETRY_INTERVAL,
                                             )
-                                            .await;
-                                            metrics::counter!("routing_redirects_total", "target" => target_name)
-                                                .increment(1);
+                                            .await
+                                            {
+                                                Ok(()) => {
+                                                    metrics::counter!("routing_redirects_total", "target" => target_name)
+                                                        .increment(1);
+                                                }
+                                                Err(e) => {
+                                                    tracing::warn!(
+                                                        "Failed to send redirect retry to {}: {}",
+                                                        client_addr, e
+                                                    );
+                                                    metrics::counter!("routing_redirect_send_errors_total", "target" => target_name)
+                                                        .increment(1);
+                                                }
+                                            }
                                         }
                                     }
                                 }
