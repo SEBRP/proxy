@@ -5,7 +5,6 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Deserialize)]
 pub struct Config {
     pub proxy: ProxyConfig,
-    /// Connector daemon connection.
     pub daemon: DaemonConfig,
     /// Optional Steam Game Server registration.  When enabled the proxy
     /// registers itself with Steam so it appears in the server browser.
@@ -56,13 +55,10 @@ fn default_transfer_intent_ttl() -> u64 {
     15
 }
 
-// ── Daemon config ────────────────────────────────────────────────────
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct DaemonConfig {
     /// Daemon gRPC address (e.g. `"127.0.0.1:50052"`).
     pub address: String,
-    /// Unique identifier for this proxy instance.
     pub proxy_id: String,
     /// Public address (ip:port) players use to connect to this proxy.
     /// Sent to the daemon so other proxies and game servers can reference it
@@ -86,8 +82,6 @@ pub struct DaemonTlsConfig {
     pub server_name: String,
 }
 
-// ── Steam auth config ────────────────────────────────────────────────
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct SteamAuthConfig {
     /// Game Server Login Token — obtain from
@@ -107,7 +101,6 @@ pub struct SteamAuthConfig {
     #[serde(default = "default_map")]
     pub map: String,
 
-    /// Gamemode shown in the browser.
     #[serde(default = "default_gamemode")]
     pub gamemode: String,
 
@@ -129,7 +122,6 @@ pub struct SteamAuthConfig {
     #[serde(default)]
     pub sv_location: Option<String>,
 
-    /// Loading screen URL shown to clients while connecting.
     #[serde(default)]
     pub sv_loadingurl: Option<String>,
 }
@@ -151,15 +143,12 @@ fn default_game_version() -> String {
 }
 
 impl SteamAuthConfig {
-    /// Resolve the hostname template, substituting placeholders with
-    /// live values.
     pub fn resolve_hostname(&self, players: u32, max_players: u32) -> String {
         self.hostname
             .replace("{players}", &players.to_string())
             .replace("{max_players}", &max_players.to_string())
     }
 
-    /// Effective max_players — falls back to the proxy-level value.
     pub fn effective_max_players(&self, proxy_max: u32) -> u32 {
         self.max_players.unwrap_or(proxy_max)
     }
@@ -177,10 +166,7 @@ impl Config {
         Ok(config)
     }
 
-    /// Attempt to reload a config file into an existing `ArcSwap`. On
-    /// success the new config is swapped in atomically and `Ok(())` is
-    /// returned. On failure the old config remains active and the error
-    /// is returned (caller should log it).
+    /// On failure the old config remains active and the error is returned.
     pub fn hot_reload(
         path: &std::path::Path,
         store: &arc_swap::ArcSwap<Config>,

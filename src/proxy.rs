@@ -28,6 +28,18 @@ use crate::steam_auth::SteamAuthHandle;
 /// Prevents trivially spoofed C2S_CONNECT from triggering the reject popup.
 const OFFLINE_CHALLENGE_TTL: Duration = Duration::from_secs(30);
 
+/// Generate a server-side challenge value mixed from request timing and source address.
+/// Mixing prevents replayed/spoofed C2S_CONNECT from triggering the reject popup.
+fn generate_challenge(src_addr: SocketAddr, client_challenge: i32) -> i32 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos();
+    (nanos as i32)
+        ^ (src_addr.port() as i32).wrapping_shl(16)
+        ^ client_challenge.wrapping_mul(0x5851F42D_u32 as i32)
+}
+
 
 /// (server_challenge, client_challenge, issued_at, reject_message)
 type PendingChallenges = Arc<DashMap<IpAddr, (i32, i32, Instant, String)>>;
@@ -107,7 +119,6 @@ impl Proxy {
 
         let mut join_set = tokio::task::JoinSet::new();
 
-        // Periodic rate limiter cleanup
         let rl = self.rate_limiter.clone();
         join_set.spawn(async move {
             loop {
@@ -129,7 +140,6 @@ impl Proxy {
                 sessions_for_cleanup.expire_transfer_intents(ttl);
                 routing_for_cleanup.expire_triage();
 
-                // Update daemon cache age metric.
                 let last_ms = state_for_cache_age.last_update_epoch_ms();
                 if last_ms > 0 {
                     let now_ms = std::time::SystemTime::now()
@@ -174,7 +184,6 @@ impl Proxy {
             });
         }
 
-        // Wait for any worker to exit
         join_set.join_next().await;
         Ok(())
     }
@@ -199,7 +208,6 @@ impl Proxy {
             let (len, src_addr) = listener.recv_from(&mut buf).await?;
             let data = &mut buf[..len];
 
-            // ── Known client ───────────────────────────────────────────────────
             if sessions.contains(&src_addr) {
                 Self::handle_known_client(
                     id, &sessions, &state, &routing, data, src_addr,
@@ -207,10 +215,7 @@ impl Proxy {
                 continue;
             }
 
-            // ── Unknown source ───────────────────────────────────────────────
-
             match classify(data) {
-                // A2S_INFO, A2S_PLAYER, A2S_RULES
                 Packet::Oob(t) if t.is_query() => {
                     if t == OobType::A2sInfo {
                         let cfg = config.load();
@@ -281,10 +286,7 @@ impl Proxy {
 
                     continue;
                 }
-                // Only create a session for A2S_GETCHALLENGE (real handshake start).
                 Packet::Oob(OobType::A2sGetChallenge) => {}
-                // Rejection two-step: client echoes the challenge we issued,
-                // we reply with the stored reject message (offline / full / …).
                 Packet::Oob(OobType::C2sConnect) => {
                     if let Some(entry) = pending_challenges.get(&src_addr.ip()) {
                         let (server_challenge, client_challenge, issued_at, ref msg) = *entry;
@@ -334,7 +336,6 @@ impl Proxy {
                 continue;
             }
 
-            // ── New client connection ──────────────────────────────────
             let cfg = config.load();
 
             let intent_ttl = Duration::from_secs(cfg.proxy.transfer_intent_ttl);
@@ -357,13 +358,7 @@ impl Proxy {
                     };
                     warn!("Rejecting connection from {} — {}", src_addr, log_reason);
                     let client_challenge = extract_getchallenge_client_challenge(data).unwrap_or(0);
-                    let nanos = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .subsec_nanos();
-                    let server_challenge = (nanos as i32)
-                        ^ (src_addr.port() as i32).wrapping_shl(16)
-                        ^ client_challenge.wrapping_mul(0x5851F42D_u32 as i32);
+                    let server_challenge = generate_challenge(src_addr, client_challenge);
                     pending_challenges.insert(src_addr.ip(), (server_challenge, client_challenge, Instant::now(), msg));
                     let server_steam_id = steam_auth.as_ref().map_or(0u64, |sa| sa.steam_id());
                     let challenge_pkt =
@@ -377,20 +372,13 @@ impl Proxy {
                 }
             };
 
-            // Reject when the proxy is full.
             if sessions.active_count() as u32 >= cfg.proxy.max_players {
                 warn!(
                     "Rejecting connection from {} — max_players ({}) reached",
                     src_addr, cfg.proxy.max_players
                 );
                 let client_challenge = extract_getchallenge_client_challenge(data).unwrap_or(0);
-                let nanos = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .subsec_nanos();
-                let server_challenge = (nanos as i32)
-                    ^ (src_addr.port() as i32).wrapping_shl(16)
-                    ^ client_challenge.wrapping_mul(0x5851F42D_u32 as i32);
+                let server_challenge = generate_challenge(src_addr, client_challenge);
                 let msg = crate::rejection_messages::render_proxy_full(&state, &cfg.daemon.proxy_id);
                 pending_challenges.insert(src_addr.ip(), (server_challenge, client_challenge, Instant::now(), msg));
                 let server_steam_id = steam_auth.as_ref().map_or(0u64, |sa| sa.steam_id());
@@ -408,7 +396,6 @@ impl Proxy {
         }
     }
 
-    /// Process a packet from a known (already-connected) client.
     async fn handle_known_client(
         id: usize,
         sessions: &SessionStore,
@@ -456,7 +443,6 @@ impl Proxy {
             return Ok(());
         }
 
-        // Password injection may produce a new buffer for C2S_CONNECT.
         let mut pw_injected: Option<Vec<u8>> = None;
 
         match classify(data) {
@@ -468,7 +454,6 @@ impl Proxy {
                     describe_packet(data),
                 );
 
-                // Extract SteamID64 from auth ticket.
                 if let Some(steam_id) = extract_steam_id_64_from_packet(data) {
                     debug!("Extracted SteamID64 {} from {}", steam_id, src_addr);
                     sessions.set_steam_id(&src_addr, steam_id);
@@ -476,7 +461,6 @@ impl Proxy {
                     metrics::counter!("steamid_extractions_total", "result" => "ok")
                         .increment(1);
 
-                    // Check routing rules for mismatch.
                     if let Some(session) = sessions.get_session(&src_addr) {
                         if let Some(target) = routing::check_routing_mismatch(
                             steam_id,
@@ -501,7 +485,6 @@ impl Proxy {
                         .increment(1);
                 }
 
-                // Inject backend password if configured.
                 if let Some(backend_addr) = sessions.get_backend_addr(&src_addr) {
                     if let Some(server) = state.get_server_by_addr(backend_addr) {
                         if let Some(ref pw) = server.password {
@@ -556,7 +539,6 @@ impl Proxy {
         Ok(())
     }
 
-    /// Create a new session for a client and forward the initial packet to the backend.
     #[allow(clippy::too_many_arguments)]
     async fn create_session(
         id: usize,
@@ -617,7 +599,6 @@ impl Proxy {
                 .increment(1);
         }
 
-        // Forward the A2S_GETCHALLENGE to the backend
         backend_socket.send_to(data, backend_addr).await?;
         Ok(())
     }

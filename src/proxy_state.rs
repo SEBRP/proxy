@@ -60,8 +60,6 @@ pub struct RoutingRuleEntry {
     pub ttl_seconds: i64,
 }
 
-/// Shared state for the proxy, populated by the daemon gRPC client.
-/// Thread-safe, lock-free reads.
 pub struct ProxyState {
     servers: DashMap<String, BackendServerInfo>,
     routing_rules: ArcSwap<Vec<RoutingRuleEntry>>,
@@ -88,8 +86,6 @@ impl ProxyState {
         }
     }
 
-    // ── Query methods (hot path — lock-free) ─────────────────────────
-
     pub fn get_server(&self, server_id: &str) -> Option<BackendServerInfo> {
         self.servers.get(server_id).map(|r| r.clone())
     }
@@ -101,7 +97,6 @@ impl ProxyState {
             .map(|r| r.clone())
     }
 
-    /// Returns the default server if it exists and is known.
     pub fn default_server(&self) -> Option<BackendServerInfo> {
         let id = self.default_server_id.load();
         if id.is_empty() {
@@ -134,12 +129,10 @@ impl ProxyState {
         self.servers.iter().map(|r| r.clone()).collect()
     }
 
-    /// First known server (arbitrary order).
     pub fn first_server(&self) -> Option<BackendServerInfo> {
         self.servers.iter().next().map(|r| r.clone())
     }
 
-    /// First known server with at least one free slot.
     pub fn first_server_with_slots(&self) -> Option<BackendServerInfo> {
         self.servers
             .iter()
@@ -154,8 +147,6 @@ impl ProxyState {
     pub fn last_update_epoch_ms(&self) -> u64 {
         self.last_update_epoch_ms.load(Ordering::Relaxed)
     }
-
-    // ── Mutation methods ─────────────────────────────────────────────
 
     pub fn upsert_server(&self, info: BackendServerInfo) {
         self.servers.insert(info.server_id.clone(), info);
@@ -206,7 +197,6 @@ impl ProxyState {
         self.daemon_connected.store(connected, Ordering::Release);
     }
 
-    /// Replace all servers atomically (used for FullConfigUpdate).
     pub fn replace_all_servers(&self, servers: Vec<BackendServerInfo>) {
         self.servers.clear();
         for s in servers {

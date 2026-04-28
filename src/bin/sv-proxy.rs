@@ -62,8 +62,6 @@ async fn main() -> Result<()> {
         info!("Prometheus metrics on http://{}/metrics", bound);
     }
 
-    // Record process start time for uptime calculation in Prometheus
-    // (uptime = current_time - process_start_time_seconds).
     metrics::gauge!("process_start_time_seconds").set(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -86,7 +84,6 @@ async fn main() -> Result<()> {
     sessions.set_routing(proxy.routing());
     let listener = proxy.listener();
 
-    // Reaper: periodically expire idle sessions and notify both sides.
     let reaper_sessions = sessions.clone();
     let reaper_config = config.clone();
     let reaper_listener = listener.clone();
@@ -108,11 +105,9 @@ async fn main() -> Result<()> {
                         .wrapping_add(1);
                     let in_ack = session.channel.last_client_seq.load(Ordering::Relaxed);
                     let chal = session.channel.channel_challenge.load(Ordering::Relaxed);
-                    // Notify client
                     let pkt = build_channel_disconnect(out_seq, in_ack, "Timed out", chal);
                     let _ = reaper_listener.send_to(&pkt, *client_addr).await;
 
-                    // Notify backend
                     let backend_pkt = build_channel_disconnect(out_seq, 0, "Client timed out", chal);
                     let _ = session
                         .backend_socket
@@ -123,7 +118,6 @@ async fn main() -> Result<()> {
         }
     });
 
-    // Start Steam Game Server registration if configured.
     let steam_handle = steam_auth::spawn_steam_auth(config.clone(), listener.clone());
     if let Some(ref sh) = steam_handle {
         info!("Steam auth enabled — proxy will appear in the server browser");
@@ -249,11 +243,9 @@ async fn disconnect_all_clients(sessions: &SessionStore, listener: &Arc<UdpSocke
                 .wrapping_add(1);
             let in_ack = session.channel.last_client_seq.load(Ordering::Relaxed);
             let chal = session.channel.channel_challenge.load(Ordering::Relaxed);
-            // Notify client
             let pkt = build_channel_disconnect(out_seq, in_ack, reason, chal);
             let _ = listener.send_to(&pkt, *client_addr).await;
 
-            // Notify backend so it frees the player slot immediately.
             let backend_socket = session.backend_socket.clone();
             let backend_addr = session.backend_addr;
             drop(session);
