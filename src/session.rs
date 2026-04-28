@@ -13,10 +13,6 @@ use crate::routing::RoutingState;
 
 pub(crate) type SessionId = SocketAddr;
 
-/// Shared atomic state for a single player connection.
-///
-/// Created once per connection and shared (via `Arc` fields) between the
-/// `Session`, the backend relay task, and the proxy packet handler.
 #[derive(Clone)]
 pub struct ChannelState {
     pub last_backend_seq: Arc<AtomicU32>,
@@ -151,21 +147,15 @@ impl SessionStore {
         }
     }
 
-    /// Attach routing state so `remove()` can clean up SteamID mappings.
-    /// Visible to all clones immediately.
     pub fn set_routing(&self, routing: RoutingState) {
         self.routing.store(Arc::new(Some(routing)));
     }
 
-    /// Access the routing state (if attached) for TUI display.
     pub fn routing(&self) -> Option<RoutingState> {
         let guard = self.routing.load();
         (**guard).clone()
     }
 
-    /// Attach a disconnect report sender.  When a session is removed,
-    /// its SteamID64 (if non-zero) is sent through this channel.
-    /// Visible to all clones immediately.
     pub fn set_disconnect_tx(&self, tx: mpsc::UnboundedSender<u64>) {
         self.disconnect_tx.store(Arc::new(Some(Arc::new(tx))));
     }
@@ -319,7 +309,6 @@ impl SessionStore {
         }
     }
 
-    /// Remove expired transfer intents.
     pub fn expire_transfer_intents(&self, max_age: std::time::Duration) {
         self.transfer_intents
             .retain(|_, intent| intent.created_at.elapsed() < max_age);
@@ -330,11 +319,9 @@ impl SessionStore {
             let duration = Instant::now().duration_since(s.connected_at).as_secs_f64();
             metrics::histogram!("session_duration_seconds").record(duration);
             self.update_gauges();
-            // Clean up permanent SteamID routing mapping.
             if let Some(ref routing) = **self.routing.load() {
                 routing.remove_steam_id(client_addr);
             }
-            // Report disconnect to daemon.
             self.report_disconnect(&s);
             s
         })
@@ -414,8 +401,6 @@ impl SessionStore {
         expired
     }
 
-    /// Find the client address for a given SteamID64.  Returns `None` if
-    /// no active session matches.
     pub fn find_by_steam_id(&self, steam_id_64: u64) -> Option<SocketAddr> {
         self.inner
             .iter()
@@ -475,8 +460,6 @@ impl SessionStore {
         result
     }
 
-    /// Count sessions grouped by backend name.
-    /// Shared implementation for `server_counts` and `update_gauges`.
     fn count_by_server(&self) -> std::collections::HashMap<String, usize> {
         let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
         for entry in self.inner.iter() {
@@ -498,7 +481,6 @@ impl SessionStore {
         }
     }
 
-    /// Send a disconnect report for a removed session (if the SteamID is known).
     fn report_disconnect(&self, session: &Session) {
         if let Some(ref tx) = **self.disconnect_tx.load() {
             let steam_id = session.channel.steam_id_64.load(Ordering::Acquire);

@@ -205,9 +205,11 @@ The transfer uses `retry`, which triggers a full disconnect/reconnect cycle. The
 
 | Risk | Severity | Notes |
 | --- | --- | --- |
-| **Transfer not yet tested e2e** | High | The retry-based transfer flow is implemented but not yet observed with real players. |
-| **Client IP masking** | Low | The proxy reports real client IPs to the daemon, which forwards them to game servers. |
 | **Added latency** | Low--Medium | One extra userspace hop per direction (two syscalls). Small on same-host/Docker deployments. |
+
+## Known Limitation
+
+- The Player Count in the Hostname of the Proxy is only the player count on this proxy and not the whole network
 
 ---
 

@@ -26,8 +26,6 @@ use crate::transfer::TransferEngine;
 
 const RECONNECT_DELAY: Duration = Duration::from_secs(5);
 
-// ── Status enum ──────────────────────────────────────────────────────
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum DaemonClientStatus {
@@ -64,9 +62,6 @@ impl std::fmt::Display for DaemonClientStatus {
     }
 }
 
-// ── Handle (shared with proxy, TUI, etc.) ────────────────────────────
-
-/// Thread-safe handle to the daemon gRPC client.
 #[derive(Clone)]
 pub struct DaemonClientHandle {
     inner: Arc<DaemonClientInner>,
@@ -112,8 +107,6 @@ impl DaemonClientHandle {
         &self.inner.state
     }
 
-    /// Queue a client connect report for the daemon.  Best-effort: if the
-    /// channel is closed the report is silently dropped.
     pub fn report_client_connect(
         &self,
         steam_id_64: &str,
@@ -129,7 +122,6 @@ impl DaemonClientHandle {
         }));
     }
 
-    /// Queue a client disconnect report for the daemon.
     pub fn report_client_disconnect(&self, steam_id_64: &str) {
         let _ = self.inner.report_tx.send(ClientReport::Disconnect(ClientDisconnectReport {
             steam_id_64: steam_id_64.to_string(),
@@ -145,9 +137,6 @@ impl DaemonClientHandle {
     }
 }
 
-// ── Spawn ────────────────────────────────────────────────────────────
-
-/// Create the handle and spawn the background gRPC client thread.
 pub fn spawn_daemon_client(
     config: Arc<ArcSwap<Config>>,
     state: Arc<ProxyState>,
@@ -193,8 +182,6 @@ pub fn spawn_daemon_client(
     info!("Daemon client thread spawned");
     handle
 }
-
-// ── Main loop (runs on dedicated OS thread via block_on) ─────────────
 
 async fn daemon_client_loop(
     handle: DaemonClientHandle,
@@ -249,8 +236,6 @@ async fn daemon_client_loop(
     }
 }
 
-// ── Connect + register + subscribe ───────────────────────────────────
-
 async fn connect_and_run(
     handle: &DaemonClientHandle,
     daemon_cfg: &DaemonConfig,
@@ -261,7 +246,6 @@ async fn connect_and_run(
     let channel = build_channel(daemon_cfg).await?;
     let mut client = proto::proxy_service_client::ProxyServiceClient::new(channel);
 
-    // ── RegisterProxy ────────────────────────────────────────────────
     let register_resp = client
         .register_proxy(proto::RegisterProxyRequest {
             proxy_id: daemon_cfg.proxy_id.clone(),
@@ -276,7 +260,6 @@ async fn connect_and_run(
         daemon_cfg.proxy_id, session_id
     );
 
-    // Apply initial config snapshot.
     if let Some(config) = register_resp.config {
         apply_full_config(handle.state(), &config);
     }
@@ -285,7 +268,6 @@ async fn connect_and_run(
     handle.set_status(DaemonClientStatus::Connected);
     metrics::gauge!("daemon_connected").set(1.0);
 
-    // ── Re-report already-connected clients ──────────────────────────
     // On a fresh registration (first connect or reconnect after daemon
     // restart) the daemon's ProxyEntry has empty connected_steam_ids.
     // Re-report every session that already completed the handshake so
@@ -312,7 +294,6 @@ async fn connect_and_run(
         }
     }
 
-    // ── Subscribe ────────────────────────────────────────────────────
     let mut stream = client
         .subscribe(proto::ProxySubscribeRequest {
             session_id: session_id.clone(),
@@ -329,7 +310,6 @@ async fn connect_and_run(
         handle.state().clone(),
     );
 
-    // ── Event loop ───────────────────────────────────────────────────
     loop {
         tokio::select! {
             event = stream.message() => {
@@ -386,8 +366,6 @@ async fn connect_and_run(
     }
 }
 
-// ── Channel / TLS setup ──────────────────────────────────────────────
-
 async fn build_channel(cfg: &DaemonConfig) -> anyhow::Result<Channel> {
     let endpoint = if let Some(ref tls) = cfg.tls {
         let ca_pem = std::fs::read_to_string(&tls.ca_cert)
@@ -415,8 +393,6 @@ async fn build_channel(cfg: &DaemonConfig) -> anyhow::Result<Channel> {
 
     Ok(channel)
 }
-
-// ── Event handlers ───────────────────────────────────────────────────
 
 async fn handle_event(
     handle: &DaemonClientHandle,
@@ -549,8 +525,6 @@ async fn handle_event(
     }
 }
 
-// ── Helpers ──────────────────────────────────────────────────────────
-
 fn apply_full_config(state: &ProxyState, config: &proto::ProxyConfig) {
     let servers: Vec<BackendServerInfo> = config
         .servers
@@ -638,7 +612,6 @@ fn event_type_label(event: &proto::ProxyEvent) -> &'static str {
     }
 }
 
-/// Disconnect all clients connected to a backend that went offline.
 async fn disconnect_backend_clients(
     sessions: &SessionStore,
     listener: &Arc<UdpSocket>,

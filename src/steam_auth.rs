@@ -179,8 +179,6 @@ impl SteamAuthHandle {
     }
 }
 
-// ── Initialization & background loop ────────────────────────────────
-
 /// Create the handle and spawn the background tasks.
 ///
 /// Returns `None` if `[steam_auth]` is not configured.
@@ -390,7 +388,6 @@ fn steam_auth_thread(
         initial_hostname
     );
 
-    // ── Callback pump loop ──────────────────────────────────────────
     let mut hostname_timer = std::time::Instant::now();
     let mut last_player_count: u32 = 0;
     let start_time = std::time::Instant::now();
@@ -480,8 +477,6 @@ fn steam_auth_thread(
     handle.set_status(SteamAuthStatus::Stopped);
     info!("Steam Game Server shut down");
 }
-
-// ── Self-query diagnostic ────────────────────────────────────────────
 
 /// Send an A2S_INFO query to our own listener port and check that we get a
 /// response.  Runs once, 15 s after Steam auth starts.  Helps confirm that

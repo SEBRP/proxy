@@ -86,8 +86,6 @@ impl RoutingState {
         }
     }
 
-    // ── Triage map ──────────────────────────────────────────────────
-
     pub fn insert_triage(&self, ip: IpAddr, steam_id_64: u64) {
         self.triage.insert(
             ip,
@@ -119,8 +117,6 @@ impl RoutingState {
         self.triage
             .retain(|_, entry| entry.created_at.elapsed() < TRIAGE_TTL);
     }
-
-    // ── Permanent SteamID map ───────────────────────────────────────
 
     pub fn insert_steam_id(&self, addr: SocketAddr, steam_id_64: u64) {
         self.steam_ids.insert(addr, steam_id_64);

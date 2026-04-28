@@ -17,7 +17,26 @@ use crate::session::{ChannelState, SessionStore};
 const REDIRECT_RETRY_COPIES: u32 = 3;
 const REDIRECT_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// Spawn a backend->client relay task.
+async fn send_disconnect_and_cleanup(
+    sessions: &SessionStore,
+    listener: &UdpSocket,
+    backend_socket: &UdpSocket,
+    client_addr: SocketAddr,
+    expected_backend: SocketAddr,
+    last_backend_seq: u32,
+    channel_challenge: u32,
+    reason: &str,
+    metric_reason: &'static str,
+) {
+    let out_seq = last_backend_seq.wrapping_add(1);
+    let client_pkt = build_channel_disconnect(out_seq, 0, reason, channel_challenge);
+    let backend_pkt = build_channel_disconnect(out_seq, 0, reason, channel_challenge);
+    let _ = listener.send_to(&client_pkt, client_addr).await;
+    let _ = backend_socket.send_to(&backend_pkt, expected_backend).await;
+    sessions.remove(&client_addr);
+    metrics::counter!("disconnects_total", "reason" => metric_reason).increment(1);
+}
+
 pub fn spawn_backend_relay(
     backend_socket: Arc<UdpSocket>,
     listener: Arc<UdpSocket>,
@@ -53,7 +72,6 @@ pub fn spawn_backend_relay(
                         let pkt = &mut buf[..len];
                         pkt_count += 1;
 
-                        // Log OOB handshake packets from backend
                         if matches!(classify(pkt), Packet::Oob(_) | Packet::OobUnknown(_)) {
                             tracing::debug!("Backend -> {}: {}", client_addr, describe_packet(pkt),);
                         }
@@ -78,8 +96,6 @@ pub fn spawn_backend_relay(
                             let raw_seq = read_seq(pkt);
                             channel.last_backend_seq.store(raw_seq, Ordering::Release);
 
-                            // Capture the netchannel challenge from the
-                            // first packet that carries one.
                             if channel.channel_challenge.load(Ordering::Relaxed) == 0 {
                                 if let Some(chal) = read_channel_challenge(pkt) {
                                     if channel.channel_challenge.compare_exchange(
@@ -92,7 +108,6 @@ pub fn spawn_backend_relay(
                                             chal, client_addr, expected_backend,
                                         );
 
-                                        // Check if this client needs a redirect (routing mismatch).
                                         if channel.needs_redirect.load(Ordering::Acquire) {
                                             let target = channel.redirect_target.lock().unwrap().take();
                                             channel.needs_redirect.store(false, Ordering::Release);
@@ -123,10 +138,6 @@ pub fn spawn_backend_relay(
                                 }
                             }
 
-                            // Report client connect to the daemon once we see
-                            // the first channel packet and have a SteamID.
-                            // Decoupled from challenge capture — the challenge
-                            // flag may not be present on early packets.
                             if !channel.connect_reported.load(Ordering::Acquire) {
                                 let sid = channel.steam_id_64.load(Ordering::Acquire);
                                 if sid != 0 && channel.connect_reported.compare_exchange(
@@ -192,17 +203,15 @@ pub fn spawn_backend_relay(
                 }
             }
 
-            // Error exit: relay died unexpectedly.
             if !clean_exit && sessions.contains(&client_addr) {
-                let out_seq = channel.last_backend_seq.load(Ordering::Relaxed).wrapping_add(1);
-                let chal = channel.channel_challenge.load(Ordering::Relaxed);
-                let reason = "Connection to backend lost";
-                let client_pkt = build_channel_disconnect(out_seq, 0, reason, chal);
-                let backend_pkt = build_channel_disconnect(out_seq, 0, reason, chal);
-                let _ = listener.send_to(&client_pkt, client_addr).await;
-                let _ = backend_socket.send_to(&backend_pkt, expected_backend).await;
-                sessions.remove(&client_addr);
-                metrics::counter!("disconnects_total", "reason" => "relay_error").increment(1);
+                send_disconnect_and_cleanup(
+                    &sessions, &listener, &backend_socket,
+                    client_addr, expected_backend,
+                    channel.last_backend_seq.load(Ordering::Relaxed),
+                    channel.channel_challenge.load(Ordering::Relaxed),
+                    "Connection to backend lost",
+                    "relay_error",
+                ).await;
             }
 
             tracing::debug!(
@@ -220,15 +229,14 @@ pub fn spawn_backend_relay(
             tracing::error!("Relay task for {} panicked: {}", client_addr, msg);
             metrics::counter!("relay_panics_total").increment(1);
             if sessions.contains(&client_addr) {
-                let out_seq = channel.last_backend_seq.load(Ordering::Relaxed).wrapping_add(1);
-                let chal = channel.channel_challenge.load(Ordering::Relaxed);
-                let reason = "Internal proxy error";
-                let client_pkt = build_channel_disconnect(out_seq, 0, reason, chal);
-                let backend_pkt = build_channel_disconnect(out_seq, 0, reason, chal);
-                let _ = listener.send_to(&client_pkt, client_addr).await;
-                let _ = backend_socket.send_to(&backend_pkt, expected_backend).await;
-                sessions.remove(&client_addr);
-                metrics::counter!("disconnects_total", "reason" => "relay_panic").increment(1);
+                send_disconnect_and_cleanup(
+                    &sessions, &listener, &backend_socket,
+                    client_addr, expected_backend,
+                    channel.last_backend_seq.load(Ordering::Relaxed),
+                    channel.channel_challenge.load(Ordering::Relaxed),
+                    "Internal proxy error",
+                    "relay_panic",
+                ).await;
             }
         }
     })

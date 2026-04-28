@@ -87,12 +87,9 @@ impl TransferEngine {
             last_backend_seq, last_client_seq, challenge
         );
 
-        // Store the transfer intent so the proxy knows where to route
-        // this client when it reconnects.
         self.sessions
             .set_transfer_intent(client_addr.ip(), new_backend_name.clone());
 
-        // Craft the retry command packet.
         // out_seq = last_backend_seq + 1 so the client accepts it as the
         // next packet in the sequence.
         // in_ack = last_client_seq to echo what we last saw from the client.
@@ -103,7 +100,6 @@ impl TransferEngine {
         // packets that arrive between send and disconnect.
         self.sessions.set_pending_retry(&client_addr, true);
 
-        // Send multiple copies to tolerate UDP loss.
         for i in 0..RETRY_COPIES {
             self.listener
                 .send_to(&retry_pkt, client_addr)
