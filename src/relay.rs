@@ -9,32 +9,12 @@ use crate::constants::{RETRY_COPIES, RETRY_INTERVAL, TRANSFER_DEADLINE};
 use crate::daemon::DaemonClientHandle;
 use crate::disconnect::disconnect_one;
 use crate::protocol::{
-    MAX_PACKET_SIZE, Packet, build_retry_command, classify, describe_packet, hex_prefix,
-    read_channel_challenge, read_seq, sniff_disconnect, write_seq,
+    MAX_PACKET_SIZE, Packet, build_retry_command, classify,
+    describe_packet, hex_prefix, read_channel_challenge, read_seq, sniff_disconnect, write_seq,
 };
 use crate::retry_send::send_with_retries;
 use crate::routing::RoutingState;
 use crate::session::{ChannelState, SessionPhase, SessionStore};
-
-async fn send_disconnect_and_cleanup(
-    sessions: &SessionStore,
-    listener: &UdpSocket,
-    backend_socket: &UdpSocket,
-    client_addr: SocketAddr,
-    expected_backend: SocketAddr,
-    last_backend_seq: u32,
-    channel_challenge: u32,
-    reason: &str,
-    metric_reason: &'static str,
-) {
-    let out_seq = last_backend_seq.wrapping_add(1);
-    let client_pkt = build_channel_disconnect(out_seq, 0, reason, channel_challenge);
-    let backend_pkt = build_channel_disconnect(out_seq, 0, reason, channel_challenge);
-    let _ = listener.send_to(&client_pkt, client_addr).await;
-    let _ = backend_socket.send_to(&backend_pkt, expected_backend).await;
-    sessions.remove(&client_addr);
-    metrics::counter!("disconnects_total", "reason" => metric_reason).increment(1);
-}
 
 pub fn spawn_backend_relay(
     backend_socket: Arc<UdpSocket>,
@@ -173,7 +153,7 @@ pub fn spawn_backend_relay(
                             // the first channel packet and have a SteamID.
                             // Decoupled from challenge capture — the challenge
                             // flag may not be present on early packets.
-                            if !channel.connect_reported.load(Ordering::Acquire) {
+                            {
                                 let sid = channel.steam_id_64.load(Ordering::Acquire);
                                 if sid != 0 {
                                     let should_report =
