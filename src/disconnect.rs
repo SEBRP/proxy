@@ -7,12 +7,13 @@ use tokio::net::UdpSocket;
 use crate::protocol::build_channel_disconnect;
 use crate::session::{Session, SessionStore};
 
-/// Send disconnect packets to both client and backend for a session, then
-/// remove it from the store.
+/// Send disconnect packets to both client and backend for a session.
 ///
-/// This is the single implementation used by the reaper, the shutdown path,
-/// and the relay error/panic handler — keeping the seq/ack/challenge logic
-/// in one place.
+/// This only sends the packets; the caller is responsible for removing the
+/// session from the store. Used by [`disconnect_all`] and [`disconnect_one`],
+/// which handle removal, as well as any other path that needs to send the
+/// packets before cleaning up — keeping the seq/ack/challenge logic in one
+/// place.
 pub async fn disconnect_session(session: &Session, listener: &Arc<UdpSocket>, reason: &str) {
     let out_seq = session
         .channel
