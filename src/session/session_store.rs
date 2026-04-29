@@ -67,6 +67,7 @@ impl SessionStore {
         let client_addr = session.client_addr;
         match self.inner.entry(client_addr) {
             Entry::Vacant(e) => {
+                metrics::gauge!("session_phase_total", "phase" => "handshaking").increment(1.0);
                 e.insert(session);
                 self.update_gauges();
                 true

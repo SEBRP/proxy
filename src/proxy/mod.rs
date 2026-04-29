@@ -12,8 +12,9 @@ use tracing::info;
 
 use crate::config::Config;
 use crate::constants::{
-    RATE_LIMITER_CLEANUP_INTERVAL, RATE_LIMITER_ENTRY_TTL, WORKER_MAX_FAST_FAILURES,
-    WORKER_RESPAWN_BASE_DELAY, WORKER_RESPAWN_MAX_DELAY, WORKER_RESPAWN_WINDOW,
+    MAINTENANCE_INTERVAL, RATE_LIMITER_CLEANUP_INTERVAL, RATE_LIMITER_ENTRY_TTL,
+    WORKER_MAX_FAST_FAILURES, WORKER_RESPAWN_BASE_DELAY, WORKER_RESPAWN_MAX_DELAY,
+    WORKER_RESPAWN_WINDOW,
 };
 use crate::daemon::DaemonClientHandle;
 use crate::proxy::rejection::RejectionHandler;
@@ -150,7 +151,7 @@ impl Proxy {
         let state_cleanup = self.state.clone();
         bg_set.spawn(async move {
             loop {
-                tokio::time::sleep(Duration::from_secs(60)).await;
+                tokio::time::sleep(MAINTENANCE_INTERVAL).await;
                 rejection_cleanup.cleanup();
                 metrics::gauge!("handshake_challenge_pending")
                     .set(rejection_cleanup.pending_count() as f64);
