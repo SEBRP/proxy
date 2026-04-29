@@ -1,5 +1,5 @@
 use super::bits::BitWriter;
-use super::types::*;
+use super::*;
 use crate::constants::{GMOD_APP_ID, SOURCE_PROTOCOL_VERSION};
 
 /// Source Engine CRC16: CRC32 folded to 16 bits via XOR.

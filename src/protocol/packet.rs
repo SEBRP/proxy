@@ -1,6 +1,6 @@
 use tracing::{debug, warn};
 
-use super::types::*;
+use super::*;
 
 // ── Packet classification ───────────────────────────────────────────
 

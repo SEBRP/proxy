@@ -1,5 +1,5 @@
 use super::packet::classify;
-use super::types::{Packet, PacketFlags};
+use super::{Packet, PacketFlags};
 
 // ── Channel challenge reading ──────────────────────────────────────
 
