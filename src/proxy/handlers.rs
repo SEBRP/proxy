@@ -31,9 +31,7 @@ pub async fn handle_known_client(
 ) -> Result<()> {
     if sniff_disconnect(data) {
         let reason = sessions
-            .get_session(&src_addr)
-            .map(|s| matches!(*s.phase.lock().unwrap(), SessionPhase::Transferring { .. }))
-            .unwrap_or(false);
+            .is_pending_retry(&src_addr);
 
         if reason {
             info!(
@@ -137,10 +135,7 @@ pub async fn handle_known_client(
                     .channel
                     .last_client_seq
                     .store(read_seq(data), Ordering::Release);
-                if matches!(
-                    *session.phase.lock().unwrap(),
-                    SessionPhase::Transferring { .. }
-                ) {
+                if session.channel.pending_retry.load(Ordering::Acquire) {
                     let ack = read_ack(data);
                     write_ack(data, ack.wrapping_sub(1));
                 }

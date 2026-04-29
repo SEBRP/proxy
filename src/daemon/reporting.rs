@@ -4,7 +4,7 @@ use tokio::net::UdpSocket;
 use tracing::{debug, info, warn};
 
 use crate::disconnect::disconnect_one;
-use crate::session::{SessionPhase, SessionStore};
+use crate::session::SessionStore;
 
 /// Disconnect all clients currently routed to a backend that went offline.
 /// Skips sessions that are mid-transfer (they're reconnecting to a new backend).
@@ -38,9 +38,7 @@ pub async fn disconnect_backend_clients(
 
     for client_addr in &clients {
         let is_transferring = sessions
-            .get_session(client_addr)
-            .map(|s| matches!(*s.phase.lock().unwrap(), SessionPhase::Transferring { .. }))
-            .unwrap_or(false);
+            .is_pending_retry(client_addr);
         if is_transferring {
             debug!(
                 "Skipping transferring session {} during backend offline disconnect",
