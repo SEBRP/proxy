@@ -35,7 +35,6 @@ impl Session {
         channel: ChannelState,
     ) -> Self {
         let now = Instant::now();
-        metrics::gauge!("session_phase_total", "phase" => "handshaking").increment(1.0);
         Self {
             client_addr,
             backend_addr,

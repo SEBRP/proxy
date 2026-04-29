@@ -168,7 +168,7 @@ sequenceDiagram
 
 - **Fresh auth tickets** -- Each transfer generates a new Steam auth ticket via the client's natural reconnect flow. No ticket reuse, no `BeginAuthSession` conflicts.
 - **Post-injection seq/ack fixup** -- The injected retry packet creates a brief seq/ack mismatch (+1/-1) that the proxy patches until the client disconnects (a few packets at most).
-- **Transfer intents** -- Keyed by SteamID, stored with a TTL (configurable, default 15s). Consumed on reconnect or expired if the client never returns.
+- **Transfer intents** -- Keyed by client IP, stored with a TTL (configurable, default 30s). Consumed on reconnect or expired if the client never returns. Clients sharing an IP (NAT) may collide — only the most recent intent per IP is retained.
 - **Password injection** -- The proxy injects per-backend passwords into `C2S_CONNECT` on the reconnect, same as initial connections.
 
 ---

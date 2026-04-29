@@ -102,6 +102,12 @@ pub const STEAM_HOSTNAME_UPDATE_INTERVAL: Duration = Duration::from_secs(5);
 pub const TUI_TICK_RATE_MS: u64 = 250;
 pub const TUI_MAX_LOG_LINES: usize = 1000;
 
+// ── Maintenance ─────────────────────────────────────────────────────
+
+/// How often the background task cleans up rejection challenges, transfer
+/// intents, known-player entries, and cache age.
+pub const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
+
 // ── State ───────────────────────────────────────────────────────────
 
 /// Minimum number of slots always reserved for bots on every game server.

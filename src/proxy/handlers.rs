@@ -205,23 +205,26 @@ pub async fn create_session(
         channel,
     );
 
-    let is_new = sessions.insert(session);
-    if is_new {
-        if route_reason == RouteReason::TransferIntent {
-            info!(
-                "[w{}] Transfer reconnect {} → backend {} ({}) via :{}",
-                worker_id, src_addr, backend_name, backend_addr, local_port
-            );
-            metrics::counter!("transfer_reconnects_total", "server" => backend_name.clone())
-                .increment(1);
-        } else {
-            info!(
-                "[w{}] New client {} → backend {} ({}) via :{} ({})",
-                worker_id, src_addr, backend_name, backend_addr, local_port, route_reason
-            );
-        }
-        metrics::counter!("sessions_created_total", "server" => backend_name.clone()).increment(1);
+    if !sessions.insert(session) {
+        // Lost a race: another worker already created a session for this client.
+        // The session we just built is dropped here (relay task aborted via Drop).
+        return Ok(());
     }
+
+    if route_reason == RouteReason::TransferIntent {
+        info!(
+            "[w{}] Transfer reconnect {} → backend {} ({}) via :{}",
+            worker_id, src_addr, backend_name, backend_addr, local_port
+        );
+        metrics::counter!("transfer_reconnects_total", "server" => backend_name.clone())
+            .increment(1);
+    } else {
+        info!(
+            "[w{}] New client {} → backend {} ({}) via :{} ({})",
+            worker_id, src_addr, backend_name, backend_addr, local_port, route_reason
+        );
+    }
+    metrics::counter!("sessions_created_total", "server" => backend_name.clone()).increment(1);
 
     backend_socket.send_to(data, backend_addr).await?;
     Ok(())
