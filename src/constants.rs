@@ -78,6 +78,17 @@ pub const OFFLINE_CHALLENGE_TTL: Duration = Duration::from_secs(30);
 
 pub const DAEMON_RECONNECT_DELAY: Duration = Duration::from_secs(5);
 
+// ── Worker respawn ───────────────────────────────────────────────────
+
+/// Initial backoff before respawning a crashed relay worker.
+pub const WORKER_RESPAWN_BASE_DELAY: Duration = Duration::from_millis(500);
+/// Maximum backoff between respawn attempts (doubles each failure).
+pub const WORKER_RESPAWN_MAX_DELAY: Duration = Duration::from_secs(30);
+/// Number of fast failures within `WORKER_RESPAWN_WINDOW` before giving up.
+pub const WORKER_MAX_FAST_FAILURES: u32 = 5;
+/// Window within which failures are counted as "fast" (crash loop detection).
+pub const WORKER_RESPAWN_WINDOW: Duration = Duration::from_secs(10);
+
 // ── Steam auth ──────────────────────────────────────────────────────
 
 /// How often we pump Steam callbacks and check for the hostname.
