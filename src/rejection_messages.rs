@@ -9,7 +9,7 @@
 //!
 //! If the proxy list is empty, the `*_NO_PROXIES` fallback is used instead.
 
-use crate::proxy_state::ProxyState;
+use crate::state::ProxyState;
 
 /// Shown when all backend game servers are at capacity (no free slots).
 pub const BACKENDS_FULL: &str = "All servers are full. Please try again later.";

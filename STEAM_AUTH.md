@@ -29,7 +29,7 @@ list, the client performs a full disconnect → reconnect cycle against the prox
   so from the user's perspective it's a brief loading screen, not a server change
 - Real SteamIDs, real auth — no hacks, no binary modules, no `sv_lan`
 
-## Previous Problem (for context)
+## Why Fresh Tickets Are Necessary
 
 Steam auth tickets are single-use. Once `BeginAuthSession()` is called on
 backend A, replaying the same ticket on backend B fails with
@@ -38,60 +38,20 @@ The Source Engine only generates a ticket during the initial connection flow —
 there is no mid-session regeneration mechanism. `retry` solves this by forcing
 the client through the full connection flow again.
 
-## What Changes in the Proxy
-
-### Can Be Removed
-
-| Component | File(s) | Reason |
-| --------- | ------- | ------ |
-| **SeqTranslator** | `seq.rs`, used in `relay.rs`, `transfer.rs`, `session.rs` | No mid-connection backend swap → no sequence offset needed. Client starts a fresh connection with seq/ack at 0. |
-| **Sequence/ACK translation** in relay | `relay.rs` (translate_to_client) | Same reason — fresh connection means native seq/ack. |
-| **Sequence/ACK translation** in proxy | `proxy.rs` (translate_to_backend) | Same reason. |
-| **Challenge swap logic** | `seq.rs` (swap_challenge, find_challenge_byte_offset) | New handshake produces matching challenges natively. |
-| **Signon reset injection** | `packet_builder.rs` (signon reset), `transfer.rs` (send signon reset) | No need to reset signon state — client does a real disconnect + reconnect. |
-| **OOB handshake replay** in transfer | `transfer.rs` (challenge/connect handshake with new backend) | The client performs its own real OOB handshake through the proxy. |
-| **Cached C2S_CONNECT payload** | `session.rs` (set_cached_connect / cached_connect) | No need to replay a cached connect packet — client sends a fresh one. |
-| *(read_seq/read_ack/write_seq/write_ack stay — needed for post-injection fixup, see below)* | | |
-
-### Must Keep
-
-| Component | File(s) | Reason |
-| --------- | ------- | ------ |
-| **Password injection** | `packet.rs` (inject_connect_password, replace_connect_password) | Still need to inject per-backend passwords into C2S_CONNECT. |
-| **`last_backend_seq` / `last_client_seq` / challenge tracking** | `relay.rs`, `proxy.rs`, `session.rs` | Still needed to craft the retry packet with valid seq/ack/challenge. Simplified: just raw values, no offset math. |
-| **`read_seq` / `read_ack` / `write_seq` / `write_ack` / `read_channel_challenge`** | `packet.rs` | Still needed: seq/challenge capture for crafting retry packet, and seq/ack patching during post-injection fixup until client disconnects. |
-| **OOB packet classification** | `packet.rs` (is_oob, classify) | Still need to identify and route OOB handshake packets. |
-| **Packet builder** (challenge, disconnect, A2S responses) | `packet_builder.rs` | Still need to build proxy-level responses (A2S_INFO, disconnect, challenge). |
-| **Steam auth** (server browser listing) | `steam_auth.rs` | Proxy still registers with Steam master server. |
-| **Health checker** | `health.rs` | Still probe backends for availability. |
-| **Session store** (core routing) | `session.rs` | Still maps client addr → backend. Simplified: no seq state, no cached connect. |
-| **Relay task** | `relay.rs` | Still forwards backend→client packets, just without translation. |
-| **Rate limiter** | `rate_limiter.rs` | Still needed for connection throttling. |
-| **TUI** | `tui/` | Still useful for monitoring. |
-
-### Must Add / Change
-
-| Change | Where | Details |
-| ------ | ----- | ------- |
-| **Transfer intent store** | `session.rs` or new field | When a transfer is requested, store `(client_addr, target_backend)` so that on reconnect the proxy knows where to route. Keyed by SteamID or client IP (IP is simpler since it doesn't change on retry). |
-| **Send `retry` command to client** | `packet_builder.rs`, `transfer.rs` | Craft a channel packet with `NET_StringCmd("retry")` using `build_channel_packet()` + `BitWriter` — same pattern as `build_channel_disconnect()`. Needs correct `out_seq`, `in_ack`, and `challenge` from the active session. |
-| **Reconnect routing** | `proxy.rs` (OOB handler) | On new C2S_CONNECT, check if this client IP has a pending transfer intent. If yes, route to target backend instead of default. Clear intent after use. |
-| **Intent expiry** | `session.rs` | Transfer intents should expire after a timeout (e.g. 10s) in case the client never reconnects. |
-| **Disconnect old backend** | `transfer.rs` or `proxy.rs` | Before or after triggering retry, send disconnect to old backend to free the player slot immediately. Or let the retry's natural disconnect handle it. |
-
 ## Transfer Flow (Detailed)
 
 ```text
-Transfer request arrives (e.g. from backend Lua via net message / HTTP)
+Transfer request arrives (e.g. from backend Lua via daemon)
   │
-  ├─ Store transfer intent: client_addr → target_backend (with TTL)
+  ├─ Session transitions: Active → PendingRedirect { target }
+  │    (relay.rs captures channel challenge → transitions to Transferring)
   │
   ├─ Proxy crafts NET_StringCmd("retry") channel packet using:
-  │     - out_seq: last_backend_seq + 1 (so client accepts it)
-  │     - in_ack:  last_client_seq      (echo what we last saw)
+  │     - out_seq: raw_seq + 1 (so client accepts it)
+  │     - in_ack:  last_client_seq (echo what we last saw)
   │     - challenge: channel challenge from session
-  │   Sends packet directly to client via proxy listener socket
-  │   Sets session flag: pending_retry = true
+  │   Sends `RETRY_COPIES` copies (`RETRY_INTERVAL` apart) to the client via proxy listener socket
+  │   Sets channel.pending_retry = true
   │
   ├─ While pending_retry (brief window until client disconnects):
   │     - Client → Backend: decrement client's ACK by 1
@@ -115,64 +75,38 @@ Transfer request arrives (e.g. from backend Lua via net message / HTTP)
        └─ Fresh Steam auth ticket → BeginAuthSession succeeds
 ```
 
-## Implementation Notes
+## Implementation
 
-The `NET_StringCmd("retry")` packet is built using the existing `build_channel_packet()`
-infrastructure in `packet_builder.rs`. The pattern is identical to `build_channel_disconnect()`:
+The `NET_StringCmd("retry")` packet is built in
+[protocol/packet_builder.rs:154](src/protocol/packet_builder.rs#L154) —
+`build_retry_command(out_seq, in_ack, challenge)`.
 
-```rust
-pub fn build_retry_command(out_seq: u32, in_ack: u32, challenge: u32) -> Vec<u8> {
-    let mut bits = BitWriter::new();
-    bits.write_bits(NetMessage::StringCmd as u32, NETMSG_TYPE_BITS);
-    for &b in b"retry" {
-        bits.write_bits(b as u32, 8);
-    }
-    bits.write_bits(0, 8); // NUL terminator
-    build_channel_packet(out_seq, in_ack, challenge, &bits.finish())
-}
-```
+The transfer is triggered from [relay.rs:98-137](src/relay.rs#L98-L137) when
+the relay task captures the channel challenge for a session in `PendingRedirect`
+phase. The phase transition to `Transferring` and the retry sends are done
+atomically under a single lock acquisition to prevent TOCTOU races.
 
-The `out_seq` and `in_ack` values must be valid for the client to accept the
-packet (Source Engine drops packets with unexpected sequence numbers). The proxy
-already tracks `last_backend_seq` and `last_client_seq` per session — these
-are needed for this packet even though they're no longer needed for translation.
+Transfer intents (IP → target backend, with TTL) live in
+[session/transfer_intent.rs](src/session/transfer_intent.rs) and are consumed
+on the client's reconnect in [proxy/handlers.rs](src/proxy/handlers.rs).
 
 ### Post-injection seq/ack fixup
 
-The injected retry packet creates a seq/ack mismatch between client and backend:
+The injected retry packet creates a brief seq/ack mismatch between client and backend:
 
 - **Client** saw an extra packet from "the server" (our injected one), so its
-  expected incoming seq is now `last_backend_seq + 2` and it will ACK the
-  injected packet's seq.
-- **Backend** never sent that packet, so it expects the client's ACK values to
+  ACK will be +1 higher than what the backend expects.
+- **Backend** never sent that packet, so it expects the client's ACK to
   match what *it* actually sent.
 
-Until the client fully disconnects (which happens quickly — `retry` triggers
-an immediate `Disconnect()`), the proxy must patch packets in both directions:
+Until the client disconnects (which happens immediately — `retry` triggers
+`Disconnect()`), the proxy patches packets in both directions:
 
 | Direction | Field | Fix |
 | --------- | ----- | --- |
-| Client → Backend | client's ACK (bytes 4-7) | Decrement by 1 (undo the extra seq the client saw) |
-| Backend → Client | backend's SEQ (bytes 0-3) | Increment by 1 (keep continuity with our injected packet) |
+| Client → Backend | client's ACK (bytes 4-7) | Decrement by 1 |
+| Backend → Client | backend's SEQ (bytes 0-3) | Increment by 1 |
 
-This is a **temporary, short-lived** fixup — it only applies to the handful of
-packets in flight between injecting `retry` and the client disconnecting. Once
-the client disconnects and reconnects, everything starts fresh with no offsets.
-
-The fixup can reuse the existing `read_seq`/`write_seq`/`read_ack`/`write_ack`
-helpers. Set a `pending_retry: bool` flag on the session when the retry packet
-is sent, and clear it when the session is torn down by the disconnect.
-
-## Open Questions
-
-- **`retry` behavior**: Does `retry` reconnect to the last `connect` address
-  (which would be the proxy IP) or does it have edge cases? Needs testing.
-- **Client experience**: How long is the reconnect? Is there a loading screen
-  flash? Acceptable for gameplay?
-- **Intent keying**: If two players share an IP (e.g. LAN party), we need
-  to key by IP:port. The client port may change on reconnect — may need to
-  key by SteamID extracted from the initial connection instead.
-- **Seq fixup edge cases**: The post-injection fixup is only +1/-1 and only
-  lasts a few packets. But if the client sends multiple packets before processing
-  `retry`, all of them need the ACK fix. Need to confirm the fixup is applied
-  consistently in both relay and proxy paths.
+`channel.pending_retry` is set when the retry packet is sent and cleared when
+the session is torn down. The fixup applies only to the handful of packets
+in flight during this window.

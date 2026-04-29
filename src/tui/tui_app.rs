@@ -1,116 +1,25 @@
-use std::collections::VecDeque;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
-use std::time::Duration;
-
 use arc_swap::ArcSwap;
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::sync::Arc;
 use tokio::net::UdpSocket;
 use tracing::Level;
 
 use crate::config::Config;
+use crate::constants::TUI_MAX_LOG_LINES;
 use crate::protocol::build_channel_disconnect;
-use crate::proxy_state::ProxyState;
 use crate::session::{SessionSnapshot, SessionStore};
+use crate::state::ProxyState;
 use crate::steam_auth::{SteamAuthHandle, SteamAuthStatus};
 use crate::transfer::TransferEngine;
 
 use multi_server_common::log_buffer::{LogBuffer, LogEntry};
 
-const MAX_LOG_LINES: usize = 1000;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Panel {
-    Servers,
-    Players,
-    Mappings,
-    Logs,
-}
-
-impl Panel {
-    pub fn next(self) -> Self {
-        match self {
-            Panel::Servers => Panel::Players,
-            Panel::Players => Panel::Mappings,
-            Panel::Mappings => Panel::Logs,
-            Panel::Logs => Panel::Servers,
-        }
-    }
-
-    pub fn prev(self) -> Self {
-        match self {
-            Panel::Servers => Panel::Logs,
-            Panel::Players => Panel::Servers,
-            Panel::Mappings => Panel::Players,
-            Panel::Logs => Panel::Mappings,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct ServerRow {
-    pub name: String,
-    pub address: String,
-    pub players: usize,
-    pub max_players: u32,
-    pub is_default: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct TransferTarget {
-    pub name: String,
-    pub address: String,
-    pub players: usize,
-    pub max_players: u32,
-}
-
-impl TransferTarget {
-    /// A target is selectable when the server has room.
-    pub fn is_available(&self) -> bool {
-        self.players < self.max_players as usize
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PopupState {
-    /// Choosing which server to transfer to.
-    Selecting,
-    /// Asking "are you sure?" before executing.
-    Confirming,
-}
-
-#[derive(Debug, Clone)]
-pub struct TransferPopup {
-    pub player_addr: SocketAddr,
-    pub player_display: String,
-    pub current_server: String,
-    pub targets: Vec<TransferTarget>,
-    pub cursor: usize,
-    pub state: PopupState,
-}
-
-#[derive(Debug, Clone)]
-pub struct KickPopup {
-    pub player_addr: SocketAddr,
-    pub player_display: String,
-    pub current_server: String,
-}
-
-/// A row in the IP→SteamID mappings panel.
-#[derive(Debug, Clone)]
-pub struct MappingRow {
-    pub ip: IpAddr,
-    pub steam_id_64: u64,
-    pub age: Duration,
-    pub kind: MappingKind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MappingKind {
-    /// Active session — stays as long as the player is connected.
-    Session,
-    /// Triage entry — short-lived (10s TTL).
-    Triage,
-}
+use super::kick_popup::KickPopup;
+use super::mapping_row::{MappingKind, MappingRow};
+use super::panel::Panel;
+use super::server_row::ServerRow;
+use super::transfer_popup::{PopupState, TransferPopup, TransferTarget};
 
 /// TUI application state — refreshed every tick from live data
 pub struct App {
@@ -163,7 +72,7 @@ impl App {
             servers: Vec::new(),
             players: Vec::new(),
             mappings: Vec::new(),
-            logs: VecDeque::with_capacity(MAX_LOG_LINES),
+            logs: VecDeque::with_capacity(TUI_MAX_LOG_LINES),
             transfer_popup: None,
             kick_popup: None,
             steam_auth_status: SteamAuthStatus::Stopped,
@@ -184,7 +93,8 @@ impl App {
     }
 
     pub fn tick(&mut self) {
-        self.log_buffer.drain_into(&mut self.logs, MAX_LOG_LINES);
+        self.log_buffer
+            .drain_into(&mut self.logs, TUI_MAX_LOG_LINES);
 
         // Refresh Steam auth status.
         if let Some(ref sa) = self.steam_auth {
@@ -217,37 +127,20 @@ impl App {
         self.players
             .sort_by(|a, b| a.backend_name.cmp(&b.backend_name));
 
-        // Build IP→SteamID mappings from active sessions + triage map.
+        // Build IP→SteamID mappings from the known-players map.
         self.mappings.clear();
-        // Active sessions with known SteamIDs.
-        for p in &self.players {
-            if p.steam_id_64 != 0 {
-                self.mappings.push(MappingRow {
-                    ip: p.client_addr.ip(),
-                    steam_id_64: p.steam_id_64,
-                    age: Duration::from_secs(p.connected_secs),
-                    kind: MappingKind::Session,
-                });
-            }
-        }
-        // Triage entries (short-lived).
         if let Some(routing) = self.sessions.routing() {
-            let session_ips: std::collections::HashSet<IpAddr> = self
-                .mappings
-                .iter()
-                .filter(|m| m.kind == MappingKind::Session)
-                .map(|m| m.ip)
-                .collect();
-            for (ip, steam_id, age) in routing.triage_snapshot() {
-                // Skip triage entries that already have an active session row.
-                if !session_ips.contains(&ip) {
-                    self.mappings.push(MappingRow {
-                        ip,
-                        steam_id_64: steam_id,
-                        age,
-                        kind: MappingKind::Triage,
-                    });
-                }
+            for (ip, steam_id, age, connected) in routing.known_players_snapshot() {
+                self.mappings.push(MappingRow {
+                    ip,
+                    steam_id_64: steam_id,
+                    age,
+                    kind: if connected {
+                        MappingKind::Session
+                    } else {
+                        MappingKind::Cached
+                    },
+                });
             }
         }
         self.mappings.sort_by(|a, b| a.ip.cmp(&b.ip));
@@ -465,14 +358,17 @@ impl App {
         };
 
         let out_seq = session
-            .channel.last_backend_seq
+            .channel
+            .last_backend_seq
             .load(std::sync::atomic::Ordering::Relaxed)
             .wrapping_add(1);
         let in_ack = session
-            .channel.last_client_seq
+            .channel
+            .last_client_seq
             .load(std::sync::atomic::Ordering::Relaxed);
         let chal = session
-            .channel.channel_challenge
+            .channel
+            .channel_challenge
             .load(std::sync::atomic::Ordering::Relaxed);
         let client_pkt = build_channel_disconnect(out_seq, in_ack, "Kicked by operator", chal);
         let backend_pkt = build_channel_disconnect(out_seq, 0, "Kicked by operator", chal);
@@ -502,7 +398,11 @@ impl App {
             tokio::spawn(async move {
                 match engine.execute_transfer(player_addr, &target).await {
                     Ok(()) => {
-                        tracing::info!("Transfer {} → {} retry sent (awaiting reconnect)", player_addr, target);
+                        tracing::info!(
+                            "Transfer {} → {} retry sent (awaiting reconnect)",
+                            player_addr,
+                            target
+                        );
                     }
                     Err(e) => {
                         tracing::error!("Transfer {} → {} failed: {}", player_addr, target, e);

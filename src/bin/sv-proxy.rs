@@ -1,21 +1,17 @@
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use std::io::IsTerminal;
 
 use anyhow::Result;
 use arc_swap::ArcSwap;
-use tokio::net::UdpSocket;
 use tracing::info;
 
 use multi_server_common::log_buffer::LogBuffer;
 use multi_server_common::{metrics_init, tracing_init};
 use sv_proxy::ProxyState;
+use sv_proxy::app::{shutdown_all_clients, shutdown_signal, spawn_config_reloader, spawn_reaper};
 use sv_proxy::config::Config;
-use sv_proxy::daemon_client::spawn_daemon_client;
-use sv_proxy::protocol::build_channel_disconnect;
+use sv_proxy::daemon::spawn_daemon_client;
 use sv_proxy::proxy::Proxy;
 use sv_proxy::session::SessionStore;
 use sv_proxy::steam_auth;
@@ -41,7 +37,9 @@ async fn main() -> Result<()> {
     if let Some(addr) = config.proxy.metrics_bind {
         use metrics_exporter_prometheus::Matcher;
         let handshake_buckets = vec![0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0];
-        let session_buckets = vec![1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0];
+        let session_buckets = vec![
+            1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0,
+        ];
         let bound = metrics_init::init_prometheus(&addr.to_string(), move |b| {
             b.set_buckets_for_metric(
                 Matcher::Prefix("transfer_duration".to_string()),
@@ -84,39 +82,7 @@ async fn main() -> Result<()> {
     sessions.set_routing(proxy.routing());
     let listener = proxy.listener();
 
-    let reaper_sessions = sessions.clone();
-    let reaper_config = config.clone();
-    let reaper_listener = listener.clone();
-    let _reaper_handle = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_secs(10));
-        loop {
-            interval.tick().await;
-            let cfg = reaper_config.load();
-            let timeout = Duration::from_secs(cfg.proxy.session_timeout);
-            let transfer_timeout = Duration::from_secs(cfg.proxy.transfer_intent_ttl);
-            let expired = reaper_sessions.expire_inactive(timeout, transfer_timeout);
-            if !expired.is_empty() {
-                tracing::info!("Reaped {} inactive session(s)", expired.len());
-                metrics::counter!("sessions_reaped_total").increment(expired.len() as u64);
-                for (client_addr, session) in &expired {
-                    let out_seq = session
-                        .channel.last_backend_seq
-                        .load(Ordering::Relaxed)
-                        .wrapping_add(1);
-                    let in_ack = session.channel.last_client_seq.load(Ordering::Relaxed);
-                    let chal = session.channel.channel_challenge.load(Ordering::Relaxed);
-                    let pkt = build_channel_disconnect(out_seq, in_ack, "Timed out", chal);
-                    let _ = reaper_listener.send_to(&pkt, *client_addr).await;
-
-                    let backend_pkt = build_channel_disconnect(out_seq, 0, "Client timed out", chal);
-                    let _ = session
-                        .backend_socket
-                        .send_to(&backend_pkt, session.backend_addr)
-                        .await;
-                }
-            }
-        }
-    });
+    let _reaper = spawn_reaper(sessions.clone(), config.clone(), listener.clone());
 
     let steam_handle = steam_auth::spawn_steam_auth(config.clone(), listener.clone());
     if let Some(ref sh) = steam_handle {
@@ -133,11 +99,8 @@ async fn main() -> Result<()> {
     proxy.set_daemon_client(daemon_handle.clone());
 
     if is_tty {
-        let transfer_engine = TransferEngine::new(
-            sessions.clone(),
-            listener.clone(),
-            state.clone(),
-        );
+        let transfer_engine =
+            TransferEngine::new(sessions.clone(), listener.clone(), state.clone());
 
         let proxy_handle = tokio::spawn(async move {
             if let Err(e) = proxy.run().await {
@@ -145,12 +108,7 @@ async fn main() -> Result<()> {
             }
         });
 
-        let mut app = App::new(
-            config.clone(),
-            sessions.clone(),
-            log_buffer,
-            state.clone(),
-        );
+        let mut app = App::new(config.clone(), sessions.clone(), log_buffer, state.clone());
         app.set_transfer_engine(transfer_engine);
         app.set_listener(listener.clone());
         if let Some(ref sh) = steam_handle {
@@ -175,85 +133,8 @@ async fn main() -> Result<()> {
         }
     }
 
-    disconnect_all_clients(&sessions, &listener, "Proxy shutting down").await;
+    shutdown_all_clients(&sessions, &listener).await;
     info!("Shutdown complete.");
 
     Ok(())
 }
-
-fn spawn_config_reloader(path: PathBuf, config: Arc<ArcSwap<Config>>) {
-    #[cfg(unix)]
-    {
-        tokio::spawn(async move {
-            let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
-                .expect("Failed to register SIGHUP handler");
-
-            loop {
-                sighup.recv().await;
-                match Config::hot_reload(&path, &config) {
-                    Ok(()) => {
-                        metrics::counter!("config_reloads_total", "result" => "ok").increment(1);
-                        tracing::info!("Config reloaded from {:?}", path);
-                    }
-                    Err(e) => {
-                        metrics::counter!("config_reloads_total", "result" => "error").increment(1);
-                        tracing::error!("Config reload failed (keeping old config): {}", e);
-                    }
-                }
-            }
-        });
-    }
-
-    #[cfg(not(unix))]
-    {
-        let _ = (path, config);
-    }
-}
-
-async fn shutdown_signal() {
-    use tokio::signal;
-
-    #[cfg(unix)]
-    {
-        let mut sigterm = signal::unix::signal(signal::unix::SignalKind::terminate()).unwrap();
-        tokio::select! {
-            _ = signal::ctrl_c() => {}
-            _ = sigterm.recv() => {}
-        }
-    }
-
-    #[cfg(not(unix))]
-    {
-        signal::ctrl_c().await.ok();
-    }
-}
-
-async fn disconnect_all_clients(sessions: &SessionStore, listener: &Arc<UdpSocket>, reason: &str) {
-    let clients = sessions.all_client_addrs();
-    if clients.is_empty() {
-        return;
-    }
-    info!("Disconnecting {} client(s): {}", clients.len(), reason);
-
-    for client_addr in &clients {
-        if let Some(session) = sessions.get_session(client_addr) {
-            let out_seq = session
-                .channel.last_backend_seq
-                .load(Ordering::Relaxed)
-                .wrapping_add(1);
-            let in_ack = session.channel.last_client_seq.load(Ordering::Relaxed);
-            let chal = session.channel.channel_challenge.load(Ordering::Relaxed);
-            let pkt = build_channel_disconnect(out_seq, in_ack, reason, chal);
-            let _ = listener.send_to(&pkt, *client_addr).await;
-
-            let backend_socket = session.backend_socket.clone();
-            let backend_addr = session.backend_addr;
-            drop(session);
-            let backend_pkt = build_channel_disconnect(out_seq, 0, reason, chal);
-            let _ = backend_socket.send_to(&backend_pkt, backend_addr).await;
-        }
-        sessions.remove(client_addr);
-        metrics::counter!("disconnects_total", "reason" => "shutdown").increment(1);
-    }
-}
-

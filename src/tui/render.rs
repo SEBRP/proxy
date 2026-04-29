@@ -5,7 +5,7 @@ use ratatui::widgets::{Block, Cell, Clear, Paragraph, Row, Table, TableState};
 
 use multi_server_common::tui as shared_tui;
 
-use super::app::{App, MappingKind, Panel};
+use super::{App, MappingKind, Panel, PopupState, TransferPopup};
 use crate::steam_auth::SteamAuthStatus;
 
 pub(super) fn draw_ui(f: &mut ratatui::Frame, app: &mut App) {
@@ -220,7 +220,7 @@ fn draw_mappings(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
         .map(|m| {
             let (kind_text, kind_color) = match m.kind {
                 MappingKind::Session => ("session", Color::Green),
-                MappingKind::Triage => ("triage", Color::Yellow),
+                MappingKind::Cached => ("cached", Color::Yellow),
             };
             let age = shared_tui::format_duration(m.age.as_secs());
             Row::new(vec![
@@ -275,7 +275,6 @@ fn draw_logs(f: &mut ratatui::Frame, area: Rect, app: &mut App) {
 
 fn draw_footer(f: &mut ratatui::Frame, area: Rect, app: &App) {
     if let Some(popup) = &app.transfer_popup {
-        use super::app::PopupState;
         let keys = match popup.state {
             PopupState::Selecting => Line::from(vec![
                 Span::styled(" ↑↓/jk", Style::default().fg(Color::Yellow)),
@@ -323,8 +322,6 @@ fn draw_footer(f: &mut ratatui::Frame, area: Rect, app: &App) {
 }
 
 fn draw_transfer_popup(f: &mut ratatui::Frame, app: &mut App) {
-    use super::app::PopupState;
-
     let popup = match &app.transfer_popup {
         Some(p) => p,
         None => return,
@@ -338,7 +335,7 @@ fn draw_transfer_popup(f: &mut ratatui::Frame, app: &mut App) {
     }
 }
 
-fn draw_transfer_select(f: &mut ratatui::Frame, area: Rect, popup: &super::app::TransferPopup) {
+fn draw_transfer_select(f: &mut ratatui::Frame, area: Rect, popup: &TransferPopup) {
     // Sizing: wide enough for server details, tall enough for all targets + header lines.
     let popup_width = 60u16.min(area.width.saturating_sub(4));
     // 2 border + 1 "from" line + 1 blank + targets + 1 padding
@@ -424,7 +421,7 @@ fn draw_transfer_select(f: &mut ratatui::Frame, area: Rect, popup: &super::app::
     f.render_widget(paragraph, popup_area);
 }
 
-fn draw_transfer_confirm(f: &mut ratatui::Frame, area: Rect, popup: &super::app::TransferPopup) {
+fn draw_transfer_confirm(f: &mut ratatui::Frame, area: Rect, popup: &TransferPopup) {
     let target = &popup.targets[popup.cursor];
     let popup_width = 50u16.min(area.width.saturating_sub(4));
     let popup_height = 8u16.min(area.height.saturating_sub(4));

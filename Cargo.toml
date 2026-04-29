@@ -1,6 +1,6 @@
 [package]
 name = "sv_proxy"
-version = "1.0.0"
+version = "1.3.0"
 edition = "2024"
 description = "Source Engine thin proxy — seamless server transfers for GMod"
 
@@ -41,7 +41,7 @@ metrics = "0.24"
 metrics-exporter-prometheus = { version = "0.18.1", default-features = false, features = ["http-listener"] }
 
 # Steam Game Server registration (server browser listing)
-steamworks = "0.12"
+steamworks = "0.13"
 
 multi-server-common = { git = "https://github.com/SEBRP/multi-server-common.git", branch = "main" }
 crc32fast = "1.5.0"

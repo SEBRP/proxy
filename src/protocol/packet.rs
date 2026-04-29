@@ -1,6 +1,6 @@
 use tracing::{debug, warn};
 
-use super::types::*;
+use super::*;
 
 // ── Packet classification ───────────────────────────────────────────
 
@@ -314,7 +314,9 @@ pub fn extract_steam_id_64(payload: &[u8]) -> Option<u64> {
 
     debug!(
         "C2S_CONNECT strings: name={:?}, game_version={:?}, ticket starts at offset {}",
-        name, game_version, CONNECT_STRINGS_OFFSET + after_ver,
+        name,
+        game_version,
+        CONNECT_STRINGS_OFFSET + after_ver,
     );
 
     // auth_ticket_len (u16 LE) — Source engine writes this as a short

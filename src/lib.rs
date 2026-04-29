@@ -4,16 +4,20 @@
 //! servers through a single public address, enabling invisible server
 //! transfers without client reconnects.
 
+pub mod app;
 pub mod config;
-pub mod daemon_client;
+pub mod constants;
+pub mod daemon;
+pub mod disconnect;
 pub mod protocol;
 pub mod proxy;
-pub mod proxy_state;
 pub mod rate_limiter;
 pub mod rejection_messages;
 pub mod relay;
+pub mod retry_send;
 pub mod routing;
 pub mod session;
+pub mod state;
 pub mod steam_auth;
 pub mod transfer;
 pub mod tui;
@@ -23,4 +27,4 @@ pub mod proto {
     tonic::include_proto!("proxy");
 }
 
-pub use proxy_state::ProxyState;
+pub use state::ProxyState;
