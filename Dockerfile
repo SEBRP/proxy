@@ -9,7 +9,7 @@ RUN steamcmd \
     +quit
 
 # ─── Build stage ───
-FROM rust:1.93-slim-bookworm AS builder
+FROM rust:1.94.1-slim-bookworm AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config git ca-certificates \

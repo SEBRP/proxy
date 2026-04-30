@@ -1,84 +1,32 @@
-# =============================================================================
-# sv-proxy configuration
-# =============================================================================
-
 [proxy]
-# Address the proxy listens on (clients connect here)
-bind = "0.0.0.0:27015"
-
+bind            = "0.0.0.0:27015"
 offline_message = "The server is currently offline. Please try again later."
-
-# Maximum concurrent player connections
-max_players = 128
-
-# Session inactivity timeout in seconds.
-# Players with no packet activity for this long get reaped.
+max_players     = 128
 session_timeout = 60
-
-# Number of concurrent relay workers sharing the listener socket.
-# Higher values reduce contention under high player counts.
-# 2 is fine for <64 players; 4 for 128+.
-relay_workers = 2
-
-# Maximum new session creations allowed per IP address per second.
-# IPs exceeding this threshold have handshake packets silently dropped.
-# Set to 0 to disable rate limiting.
-rate_limit_per_ip = 3
-
-# How long (in seconds) a transfer intent stays valid after the proxy
-# sends the retry command. The client must reconnect within this window
-# to be routed to the target backend.
-transfer_intent_ttl = 15
-
-# HTTP address for Prometheus /metrics endpoint.
-# Omit or comment out to disable metrics export.
-metrics_bind = "0.0.0.0:9100"
-
-# =============================================================================
-# Daemon connection
-# The proxy receives server list, routing rules, and health status from the
-# connector daemon via gRPC.
-# =============================================================================
+relay_workers   = 2          # needs to be tested
+rate_limit_per_ip    = 3     # new sessions per IP per second; 0 = disabled
+transfer_intent_ttl  = 15    # seconds the client has to reconnect after a transfer
+metrics_bind    = "0.0.0.0:9100"  # optional Prometheus endpoint
 
 [daemon]
-# Daemon gRPC address (the proxy port, not the game server port)
-address = "grpc-daemon:50052"
-# Unique identifier for this proxy instance (must match the proxy client cert CN)
-proxy_id = "sv-proxy-1"
-# Public address (ip:port) that players use to connect to this proxy.
-# Sent to the daemon so other proxies can reference it in rejection messages.
-public_address = "0.0.0.0:27015"
+address        = "localhost:50052"  # use localhost when running with network_mode: host (see daemons/docker-compose.yml)
+proxy_id       = "sv-proxy-1"
+public_address = "0.0.0.0:27015"  # sent to daemon for rejection messages to reference to this proxy
 
-# TLS configuration for mTLS with the daemon.
-# Omit the entire [daemon.tls] section to connect without TLS (e.g. local Docker networks).
+# omit [daemon.tls] to connect without TLS (e.g. local Docker networks)
 [daemon.tls]
-ca_cert = "certs/ca.crt"
-cert = "certs/proxy.crt"
-key = "certs/proxy.key"
+ca_cert     = "certs/ca.crt"
+cert        = "certs/proxy.crt"
+key         = "certs/proxy.key"
 server_name = "daemon"
 
-# =============================================================================
-# Steam authentication
-# Enables server browser listing and Steam query responses.
-# Remove this section to disable Steam auth entirely.
-# =============================================================================
-
+# omit [steam_auth] to disable Steam auth entirely
 [steam_auth]
-# Game Server Login Token — obtain from https://steamcommunity.com/dev/managegameservers (App ID 4000)
-# Leave empty to log on anonymously.
-gslt = ""
-
-# Server browser display name. Supports {players} and {max_players} placeholders.
-hostname = "Proxy [{players}/{max_players}]"
-
-# Map and gamemode shown in the server browser.
-map = "gm_construct"
+gslt     = ""  # GSLT from https://steamcommunity.com/dev/managegameservers (App ID 4000)
+hostname = "Proxy [{players}/{max_players}]"  # supports {players} and {max_players}
+map      = "gm_construct"
 gamemode = "sandbox"
-
-# Override max players shown in server browser (defaults to proxy.max_players).
 max_players = 128
 
-# Game version string reported to Steam. Must match atleast the current GMod version
-# or the server will appear as outdated in the browser.
-# Find the correct value by running `version` in a vanilla GMod server console.
+# must match current GMod version — run `version` in a vanilla server console
 version = "2025.03.26"
