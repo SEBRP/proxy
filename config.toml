@@ -10,7 +10,7 @@ metrics_bind    = "0.0.0.0:9100"  # optional Prometheus endpoint
 
 [daemon]
 address        = "localhost:50052"  # use localhost when running with network_mode: host (see daemons/docker-compose.yml)
-proxy_id       = "sv-proxy-1"
+proxy_id       = "proxy-1"
 public_address = "0.0.0.0:27015"  # sent to daemon for rejection messages to reference to this proxy
 
 # omit [daemon.tls] to connect without TLS (e.g. local Docker networks)
@@ -18,7 +18,7 @@ public_address = "0.0.0.0:27015"  # sent to daemon for rejection messages to ref
 ca_cert     = "certs/ca.crt"
 cert        = "certs/proxy.crt"
 key         = "certs/proxy.key"
-server_name = "daemon"
+server_name = "SEBRP-MULTISERVER-DAEMON"
 
 # omit [steam_auth] to disable Steam auth entirely
 [steam_auth]
@@ -29,4 +29,4 @@ gamemode = "sandbox"
 max_players = 128
 
 # must match current GMod version — run `version` in a vanilla server console
-version = "2025.03.26"
+version = "2026.04.29"
