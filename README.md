@@ -1,5 +1,7 @@
 # sv-proxy
 
+> **AI usage:** All code in this project was written by hand. The commits that removed the private-token usage from CI/Docker builds and that cleaned up this README were made with AI assistance (Claude). Design docs and research notes for this project were created with AI.
+
 Transparent UDP proxy for Garry's Mod that routes players between multiple SRCDS backends. Players connect to a single address and are transferred between backends with a brief loading screen.
 
 ```mermaid
@@ -69,3 +71,15 @@ Set `metrics_bind` in `config.toml` to enable the Prometheus endpoint. Grafana d
 
 - Player count in the proxy hostname reflects only this proxy, not the whole network
 - Transfer intents are keyed by client IP — clients behind NAT sharing an IP may collide (last intent wins)
+
+## Related projects
+
+- [multi-server-stack](https://github.com/SEBRP/multi-server-stack): guide for connecting all of the projects below, with an example compose file.
+- [gRPC-connector](https://github.com/SEBRP/gRPC-connector): the daemon that manages backends and routing rules for the proxy, plus the GMod module and addon.
+- [multi-server-common](https://github.com/SEBRP/multi-server-common): shared library, fetched automatically by Cargo.
+- [game-server](https://github.com/SEBRP/game-server): Docker stack for the backend servers.
+- [voice-relay](https://github.com/SEBRP/voice-relay): cross-server voice chat.
+
+## License
+
+[MITNC-1.0](LICENSE) (MIT with an exclusion for Anthropic and its affiliates, source-available).
