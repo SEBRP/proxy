@@ -24,25 +24,17 @@ COPY proto/ proto/
 # 2) Dummy source to pre-build dependencies (cached layer)
 RUN mkdir src && echo "fn main() {}" > src/main.rs
 
-RUN --mount=type=secret,id=git_token \
-    --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/build/target \
-    echo "machine github.com login x-access-token password $(cat /run/secrets/git_token)" > ~/.netrc && \
-    chmod 600 ~/.netrc && \
-    CARGO_NET_GIT_FETCH_WITH_CLI=true cargo build --release && \
-    rm ~/.netrc
+    CARGO_NET_GIT_FETCH_WITH_CLI=true cargo build --release
 
 # 3) Copy real source and rebuild (only this layer invalidates on code changes)
 COPY src/ src/
 RUN touch src/main.rs
 
-RUN --mount=type=secret,id=git_token \
-    --mount=type=cache,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/build/target \
-    echo "machine github.com login x-access-token password $(cat /run/secrets/git_token)" > ~/.netrc && \
-    chmod 600 ~/.netrc && \
     CARGO_NET_GIT_FETCH_WITH_CLI=true cargo build --release && \
-    rm ~/.netrc && \
     # Copy artifacts out of the cache mount (cache mounts are not part of the layer)
     cp target/release/sv-proxy /tmp/sv-proxy && \
     strip /tmp/sv-proxy && \

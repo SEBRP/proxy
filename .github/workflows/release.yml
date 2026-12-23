@@ -25,9 +25,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Configure git credentials
-        run: git config --global url."https://x-access-token:${{ secrets.PRIVATE_TOKEN }}@github.com/".insteadOf "https://github.com/"
-
       - name: Install stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
@@ -85,5 +82,3 @@ jobs:
           tags: |
             ghcr.io/sebrp/sv-proxy:latest
             ghcr.io/sebrp/sv-proxy:${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
-          secrets: |
-            git_token=${{ secrets.PRIVATE_TOKEN }}
